@@ -53,5 +53,6 @@ fi
 	-L"$OMPI_PATH/lib" -lmpi -lopen-pal \
 	-Wl,--as-needed -L"$CUDA_PATH/lib64" -lcudart -lm
 
+chmod u+x "$ROOT/$GPU_BIN"
 echo "OK: $ROOT/$GPU_BIN (C, Open MPI $OMPI_VERSION, UCX $UCX_VERSION)"
 ldd "$ROOT/$GPU_BIN" | grep -E 'libmpi|open-pal|libcudart|libucp|libuct' || true
