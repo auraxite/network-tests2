@@ -345,7 +345,7 @@ char **build_rank_labels(const char *hosts_recv, int nproc, int host_len) {
 		const char *token = host[pos] ? host + pos : host;
 
 		labels[r] = xmalloc(LABEL_LEN);
-		snprintf(labels[r], LABEL_LEN, "%s.%d", token, local_idx);
+		snprintf(labels[r], LABEL_LEN, "%.*s.%d", LABEL_LEN - 16, token, local_idx);
 	}
 	free(seen);
 	free(counts);

@@ -81,7 +81,7 @@ static int read_first_line(const char *path, char *out, size_t cap) {
 
 /* Есть ли у карты порт InfiniBand (Ethernet-карты пропускаем). */
 static int is_infiniband(const char *dev_dir) {
-	char ports[PATH_MAX];
+	char ports[PATH_MAX + 8];
 	snprintf(ports, sizeof(ports), "%s/ports", dev_dir);
 	DIR *d = opendir(ports);
 	if (!d) return 0;
@@ -122,7 +122,7 @@ static int closest_ib_device(const char *gpu_pci, char *out, size_t cap) {
 		size_t n = 0;
 		while (gpath[n] && ipath[n] && gpath[n] == ipath[n]) ++n;
 		if (!found || n > best_len) {
-			snprintf(out, cap, "%s", e->d_name);
+			snprintf(out, cap, "%.*s", (int)(cap - 1), e->d_name);   /* имена карт короткие (mlx5_0) */
 			best_len = n;
 			found = 1;
 		}
