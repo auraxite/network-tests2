@@ -1,8 +1,21 @@
-# Настройки gpu_tests2: те же раздел, версии и пути, что у gpu_tests (config.sh рядом),
-# своя только программа. Подключается через source из build/build.sh, submit.sh и task.sbatch.
-_GPU2_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "${_GPU2_DIR}/../gpu_tests/config.sh"
+# Общие настройки кластера для всех скриптов gpu_tests2 (подключается через source).
+# Для другого кластера правится только этот файл.
+# Любую настройку можно переопределить при запуске: PARTITION=другой bash build/build.sh
 
-# Программа на C (gpu_tests2), своя для каждой версии UCX. Имя не совпадает с программой
-# gpu_tests (gpu-ucx-*), чтобы их нельзя было перепутать в журналах заданий.
+PARTITION="${PARTITION:-intel-a100-pci5}"   # раздел Slurm для сборки и измерений
+
+# Версии. Сборки разных версий UCX живут рядом и не мешают друг другу:
+# у каждой свой UCX, свой Open MPI (собранный именно с ним) и своя программа.
+# Вернуться к прежней: UCX_VERSION=1.15.0 bash submit.sh ...
+UCX_VERSION="${UCX_VERSION:-1.22.0}"
+OMPI_VERSION="${OMPI_VERSION:-5.0.10}"
+UCX_PATH="${UCX_PATH:-$HOME/opt/ucx-$UCX_VERSION}"          # куда ставит build_ucx.sh
+# Open MPI собирается под конкретный UCX. Сборка с 1.15.0 исторически лежит без суффикса.
+if [ "$UCX_VERSION" = 1.15.0 ]; then
+	OMPI_PATH="${OMPI_PATH:-$HOME/opt/openmpi-$OMPI_VERSION}"
+else
+	OMPI_PATH="${OMPI_PATH:-$HOME/opt/openmpi-$OMPI_VERSION-ucx-$UCX_VERSION}"
+fi
+# Программа измерений на C (gpu_tests2): своя для каждой версии UCX
 GPU_BIN="${GPU2_BIN:-gpu2-ucx-$UCX_VERSION}"
+CUDA_PATH="${CUDA_PATH:-/usr/local/cuda}"

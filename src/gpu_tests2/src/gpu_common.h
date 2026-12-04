@@ -27,7 +27,19 @@ typedef enum { MODE_ONE_TO_ONE, MODE_ALL_TO_ALL, MODE_ONE_TO_ALL, MODE_ALL_TO_ON
                  [8] bad     — после полного завершения приёма длина или содержимое неверны
                  [9] early   — в момент отметки времени края сообщения ещё не те
                                (только одновременные режимы) */
-#define ACK_FIELDS 10
+typedef enum {
+	ACK_AVG = 0,
+	ACK_MED,
+	ACK_MIN,
+	ACK_MAX,
+	ACK_VAR,
+	ACK_STD,
+	ACK_VALID,
+	ACK_V_CHECKED,
+	ACK_V_BAD,
+	ACK_V_EARLY,
+	ACK_FIELDS
+} AckField;
 
 typedef struct {
 	size_t      nbytes;
@@ -127,7 +139,6 @@ ProbeResult cpu_probe(void);
 unsigned verify_tag(long it, int src, int dst);
 void     verify_fill(void *dev, size_t n, unsigned tag);
 int      verify_ok(const void *dev, size_t n, unsigned tag);
-int      verify_host_ok(const void *host, size_t n, unsigned tag);
 /* Только первые и последние VERIFY_EDGE байт, чтение на своём неблокирующем потоке. */
 int      verify_edges_ok(const void *dev, size_t n, unsigned tag, cudaStream_t stream);
 void     print_verify_line(const char *src_label, const char *dst_label, const double *ack);

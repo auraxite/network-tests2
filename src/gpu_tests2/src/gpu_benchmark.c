@@ -323,6 +323,73 @@ static void print_ucx_config(int cuda_aware, Env env) {
 	}
 }
 
+/* Выбор GPU для ранга после MPI_Init и сверка с ранним выбором (до MPI_Init). */
+static int select_local_gpu(int rank, int local_rank, int early_gpu, const Args *args,
+                            int *gpu_count_out) {
+	int count = 0;
+	cudaGetDeviceCount(&count);
+	if (count <= 0) {
+		fprintf(stderr, "rank %d: no visible CUDA devices\n", rank);
+		MPI_Abort(MPI_COMM_WORLD, 1);
+	}
+	int gpu = 0;
+	if (count > 1) {
+		if (local_rank >= count) {
+			fprintf(stderr, "rank %d (local_rank %d) has no dedicated GPU: node exposes only %d devices.\n%s",
+			        rank, local_rank, count, ONE_RANK_PER_GPU_HINT);
+			MPI_Abort(MPI_COMM_WORLD, 1);
+		}
+		gpu = local_rank;
+	}
+	if (args->n_gpus > 0) {
+		if (local_rank >= args->n_gpus || args->gpus[local_rank] >= count) {
+			fprintf(stderr, "rank %d (local_rank %d): в --gpus нет GPU для этого ранга или номер больше "
+			                "числа видимых GPU (%d)\n", rank, local_rank, count);
+			MPI_Abort(MPI_COMM_WORLD, 1);
+		}
+		gpu = args->gpus[local_rank];
+	}
+	if (early_gpu >= 0 && early_gpu != gpu)
+		fprintf(stderr, "rank %d: ранний выбор GPU (%d, из окружения лаунчера) разошёлся с MPI "
+		                "local_rank (%d). Беру %d, но UCX_NET_DEVICES уже зафиксирован под %d — выбор "
+		                "карты может быть неоптимальным.\n",
+		        rank, early_gpu, local_rank, gpu, early_gpu);
+	cuda_ok(cudaSetDevice(gpu), "cudaSetDevice");
+	*gpu_count_out = count;
+	return gpu;
+}
+
+/* --pin-main: закрепляет главный поток на K-м CPU маски (после MPI_Init и контекста CUDA). */
+static void apply_pin_main(int rank, int nproc, const Args *args) {
+	int pinned = -1;
+	if (args->pin_main >= 0) {
+		cuda_ok(cudaFree(NULL), "cudaFree(0) context");
+		pinned = pin_thread_to_mask_cpu(args->pin_main);
+	}
+	int *all = rank == 0 ? xmalloc((size_t)nproc * sizeof(int)) : NULL;
+	mpi_ok(MPI_Gather(&pinned, 1, MPI_INT, all, 1, MPI_INT, 0, MPI_COMM_WORLD), "MPI_Gather pin");
+	if (rank == 0) {
+		out_printf("Pin:");
+		for (int r = 0; r < nproc; ++r) out_printf(" r%d=%d", r, all[r]);
+		if (args->pin_main < 0) out_printf(" (off)\n");
+		else out_printf(" (K=%d)\n", args->pin_main);
+	}
+	free(all);
+}
+
+/* NUMA-узел (процессор) каждого GPU для --sys-via-host и шапки результатов. */
+static int *gather_gpu_numa(int rank, int nproc, const Args *args, const RankInfo *ri) {
+	int *gpu_numa = xcalloc((size_t)nproc, sizeof(int));
+	int  my_numa  = gpu_numa_node(ri_pci(ri, rank));
+	mpi_ok(MPI_Allgather(&my_numa, 1, MPI_INT, gpu_numa, 1, MPI_INT, MPI_COMM_WORLD),
+	       "MPI_Allgather gpu_numa");
+	out_printf("GPU NUMA:");
+	for (int r = 0; r < nproc; ++r) out_printf(" r%d=%d", r, gpu_numa[r]);
+	out_printf("\nSYS pairs via host: %s%s\n", args->sys_via_host ? "on" : "off",
+	           args->sys_via_host_def ? " (default for custom)" : "");
+	return gpu_numa;
+}
+
 int main(int argc, char **argv) {
 	/* Оба шага обязаны идти до MPI_Init: UCX читает окружение при инициализации. */
 	const char *env_arg  = pre_scan_arg(argc, argv, "--env");
@@ -364,37 +431,8 @@ int main(int argc, char **argv) {
 	int *on_my_node = xcalloc((size_t)nproc, sizeof(int));
 	for (int i = 0; i < node_size; ++i) on_my_node[node_ranks[i]] = 1;
 
-	/* GPU ранга: номер на узле среди видимых устройств (один GPU — номер 0). Остаток от
-	   деления не используется: двум рангам нельзя давать один GPU. */
 	int local_gpu_count = 0;
-	cudaGetDeviceCount(&local_gpu_count);
-	if (local_gpu_count <= 0) {
-		fprintf(stderr, "rank %d: no visible CUDA devices\n", rank);
-		MPI_Abort(MPI_COMM_WORLD, 1);
-	}
-	int local_gpu = 0;
-	if (local_gpu_count > 1) {
-		if (local_rank >= local_gpu_count) {
-			fprintf(stderr, "rank %d (local_rank %d) has no dedicated GPU: node exposes only %d devices.\n%s",
-			        rank, local_rank, local_gpu_count, ONE_RANK_PER_GPU_HINT);
-			MPI_Abort(MPI_COMM_WORLD, 1);
-		}
-		local_gpu = local_rank;
-	}
-	if (args.n_gpus > 0) {   /* --gpus 0,2: GPU по списку, а не по локальному рангу */
-		if (local_rank >= args.n_gpus || args.gpus[local_rank] >= local_gpu_count) {
-			fprintf(stderr, "rank %d (local_rank %d): в --gpus нет GPU для этого ранга или номер больше "
-			                "числа видимых GPU (%d)\n", rank, local_rank, local_gpu_count);
-			MPI_Abort(MPI_COMM_WORLD, 1);
-		}
-		local_gpu = args.gpus[local_rank];
-	}
-	if (early_gpu >= 0 && early_gpu != local_gpu)
-		fprintf(stderr, "rank %d: ранний выбор GPU (%d, из окружения лаунчера) разошёлся с MPI "
-		                "local_rank (%d). Беру %d, но UCX_NET_DEVICES уже зафиксирован под %d — выбор "
-		                "карты может быть неоптимальным.\n",
-		        rank, early_gpu, local_gpu, local_gpu, early_gpu);
-	cuda_ok(cudaSetDevice(local_gpu), "cudaSetDevice");
+	const int local_gpu = select_local_gpu(rank, local_rank, early_gpu, &args, &local_gpu_count);
 
 	out_open(rank, args.out_path);
 
@@ -404,44 +442,15 @@ int main(int argc, char **argv) {
 
 	print_header(&args, nproc, &ri);
 	print_ucx_config(cuda_aware, args.env);
-
-	/* --pin-main: главный поток (он крутит опрос в замерах) — на один CPU. После MPI_Init и
-	   создания контекста CUDA, поэтому их служебные потоки остаются на всей маске ранга. */
-	int pinned = -1;
-	if (args.pin_main >= 0) {
-		cuda_ok(cudaFree(NULL), "cudaFree(0) context");
-		pinned = pin_thread_to_mask_cpu(args.pin_main);
-	}
-	{
-		int *all = rank == 0 ? xmalloc((size_t)nproc * sizeof(int)) : NULL;
-		mpi_ok(MPI_Gather(&pinned, 1, MPI_INT, all, 1, MPI_INT, 0, MPI_COMM_WORLD), "MPI_Gather pin");
-		if (rank == 0) {
-			out_printf("Pin:");
-			for (int r = 0; r < nproc; ++r) out_printf(" r%d=%d", r, all[r]);
-			if (args.pin_main < 0) out_printf(" (off)\n");
-			else out_printf(" (K=%d)\n", args.pin_main);
-		}
-		free(all);
-	}
-
-	/* Процессор каждого GPU — для --sys-via-host и для шапки */
-	int *gpu_numa = xcalloc((size_t)nproc, sizeof(int));
-	{
-		int my_numa = gpu_numa_node(ri_pci(&ri, rank));
-		mpi_ok(MPI_Allgather(&my_numa, 1, MPI_INT, gpu_numa, 1, MPI_INT, MPI_COMM_WORLD),
-		       "MPI_Allgather gpu_numa");
-		out_printf("GPU NUMA:");
-		for (int r = 0; r < nproc; ++r) out_printf(" r%d=%d", r, gpu_numa[r]);
-		out_printf("\nSYS pairs via host: %s%s\n", args.sys_via_host ? "on" : "off",
-		           args.sys_via_host_def ? " (default for custom)" : "");
-	}
+	apply_pin_main(rank, nproc, &args);
+	int *gpu_numa = gather_gpu_numa(rank, nproc, &args, &ri);
 
 	mpi_ok(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier before benchmark");
 	if (args.mode == MODE_ONE_TO_ONE)
 		schedule_one_to_one(rank, nproc, &args, node_comm, local_rank, on_my_node, rank_labels,
 		                    gpu_numa);
 	else
-		schedule_simultaneous(rank, nproc, &args, rank_labels);
+		schedule_simultaneous(rank, nproc, &args, on_my_node, rank_labels, gpu_numa);
 
 	out_close();
 	free(gpu_numa);

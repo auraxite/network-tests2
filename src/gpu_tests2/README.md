@@ -25,6 +25,8 @@
    - Имя переменной для типа памяти промежуточных буферов в разных версиях UCX разное (с 1.18 по умолчанию
      они в VRAM). `build/build.sh` берёт его из `ucx_info -c` той сборки UCX, с которой собирается
      программа, и печатает; если не нашёл — предупреждение при сборке и в шапке результатов.
+     На кластере (UCX 1.22.0, сборка 28.11.2026): `UCX_RNDV_FRAG_MEM_TYPES`, по умолчанию `host,cuda`;
+     в host программа выставляет `host`.
 3. **Нужна CUDA-aware MPI.** Прежний запасной путь «MPI без CUDA → копировать через RAM» убран: буферы всегда
    в памяти GPU, без поддержки CUDA программа завершается с ошибкой.
 4. **`--sys-via-host` остался копированием силами программы** (общий буфер узла в RAM): он касается только
@@ -41,28 +43,61 @@
 
 ## Сборка и запуск
 
-Open MPI и UCX — общие с gpu_tests (`../gpu_tests/build/build_ucx.sh`, `build_openmpi.sh`), версии и
-раздел — `../gpu_tests/config.sh` (подключается из `config.sh`).
+Модуль полностью автономен: скрипты сборки Open MPI и UCX (`build/build_ucx.sh`, `build/build_openmpi.sh`),
+настройки (`config.sh`), `task.sbatch`, `paths/`, `experiments/` и `analysis/` находятся внутри `gpu_tests2`.
 
 ```
+bash build/build_ucx.sh                # один раз: UCX в ~/opt
+bash build/build_openmpi.sh            # один раз: Open MPI с UCX, CUDA и правкой pml ucx
 bash build/build.sh                    # программа gpu2-ucx-<версия> здесь (через srun на узле с GPU)
+bash analysis/py.sh                    # один раз: .venv с зависимостями обработки
 bash submit.sh task.sbatch host_proto  # таблицы протоколов UCX в host и custom (см. experiments/host_proto.conf)
-bash submit.sh task.sbatch main        # основной эксперимент; main.conf копируется из gpu_tests
+bash submit.sh task.sbatch main        # основной эксперимент (experiments/main.conf)
+bash analysis/results.sh               # теплокарты и NetCDF по results/
 ```
 
-Скрипт задания общий — `../gpu_tests/task.sbatch`: он берёт `config.sh`, `experiments/`, программу и пишет
-`results/` в каталоге отправки, то есть здесь. Описание эксперимента, которого нет в `experiments/`,
-`submit.sh` копирует из `../gpu_tests/experiments` при первом запуске.
+## Структура и описание файлов
 
-## Проверка перехода на C
+### Корень (`src/gpu_tests2/`)
+- `Makefile` — сборка бинарника `gpu2` из `src/*.c` через `mpicc` с CUDA.
+- `config.sh` — настройки кластера: раздел Slurm (`PARTITION`), версии и пути к UCX, Open MPI, CUDA и имя программы (`GPU_BIN`).
+- `submit.sh` — обёртка над `sbatch`: подхватывает `config.sh`, проверяет наличие бинарника и отправляет `task.sbatch`.
+- `task.sbatch` — основной Slurm-скрипт запуска экспериментов по конфигам из `experiments/*.conf`.
+- `README.md` — документация модуля.
 
-1. `host_proto` — убедиться, что в host нет `cuda_ipc` и прямой регистрации VRAM на адаптере.
-2. `main` двумя–четырьмя независимыми заданиями на g5500-4/5:
-   `bash experiments/submit_series.sh main 4` (копия скрипта gpu_tests, ставит задания программы gpu2).
-   Эталон — hyp_12025, hyp_12027, hyp_12030, hyp_12266 (C++, те же узлы, тот же main.conf). custom: медианы
-   пар по методике должны попасть в разброс между заданиями C++ (±5%). host: ожидается расхождение —
-   это другая среда (копирование силами UCX частями против копирования силами программы целиком).
+### Исходный код (`src/`)
+- `gpu_benchmark.c` — точка входа `main()`: до `MPI_Init` выбирает GPU, ближайший IB-адаптер по `/sys` и выставляет переменные UCX; после `MPI_Init` проверяет распределение GPU, печатает шапку и запускает нужный режим.
+- `gpu_one_to_one.c`, `gpu_one_to_one.h` — режим `one_to_one`: поочерёдное измерение всех пар GPU (блокирующий и неблокирующий обмен, синхронизация пары `rendezvous`, обход пар разных CPU через общий буфер `--sys-via-host`, случайный порядок, `--prespin-sec`, `--probe`, `--cpu-log`, `--verify`).
+- `gpu_simultaneous.c`, `gpu_simultaneous.h` — одновременные режимы (`all_to_all`, `one_to_all`, `all_to_one`): неблокирующие `MPI_Irecv`/`MPI_Isend` + `MPI_Waitany` с общим барьером перед итерацией.
+- `gpu_common.c`, `gpu_common.h` — общие утилиты: разбор аргументов, расчёт статистик (`fill_ack`), печать результатов и запись `.raw`/`.sprobe`/`.scpu`, проверка данных (`--verify`), привязка потока (`--pin-main`), генератор случайных чисел и тесты CPU (`core_ns`, `l3_ns`), общее окно в RAM (`MPI_Win_allocate_shared`).
 
-Проверено без кластера (MinGW gcc с заглушками MPI и CUDA): компиляция с `-Wall -Wextra -Wpedantic`,
-формат строк `pair`, `verify`, `.raw`, `.sprobe`, медиана и дисперсия, метки рангов, разбор `--gpus`,
-перестановка пар. На кластере программа ещё не собиралась.
+### Сборка (`build/`)
+- `build.sh` — компиляция программы `gpu2-ucx-<версия>` через `srun` на GPU-узле с автоопределением переменной UCX для буферов фрагментов.
+- `build_ucx.sh`, `_ucx_build_job.sh` — скачивание и сборка UCX с поддержкой CUDA в `~/opt`.
+- `build_openmpi.sh`, `_openmpi_build_job.sh` — сборка Open MPI с поддержкой UCX, CUDA, Slurm/PMIx и правкой публикации адреса UCX.
+
+### Эксперименты (`experiments/`)
+- `README.md` — описание форматов и правил составления `.conf`-файлов.
+- `submit_series.sh` — отправка серии из `N` независимых заданий одного эксперимента подряд на одни узлы.
+- `default.conf` — базовый одиночный запуск.
+- `main.conf` — основной эксперимент (полная методика и варианты без отдельных шагов, пороги UCX).
+- `reproducibility.conf` — проверка повторяемости (`full` vs `old` на сетке 64 Б – 16 МБ).
+- `host_proto.conf` — проверка таблиц протоколов UCX в средах `host` и `custom`.
+- `modes_method.conf` — сравнение режимов `one_to_one`, `one_to_all`, `all_to_one`, `all_to_all` по методике (2 GPU на узел).
+- `modes_4gpu.conf` — сравнение всех 4 режимов на 2 узлах по 4 GPU (с автоматическим `--sys-via-host` в `custom`).
+- `warmup300.conf` — проверка прогрева 300 передач против 100 (устранение медленного начала NVLink).
+- `autothresh_method.conf` — замеры `auto` / `eager` / `rndv` для поиска оптимального порога UCX.
+- `p2pcheck.conf` — сравнение `MPI_Send` и `MPI_Isend + MPI_Wait`.
+- `verify.conf` — проверка корректности передаваемых данных (`--verify`).
+
+### Анализ маршрутов (`paths/`)
+- `collect_env.sh` — сбор снимка топологии узла (`nvidia-smi topo`, `ibv_devinfo`, дерево PCIe, `ucx_info`).
+- `paths_possible.py` — полный перебор теоретически возможных маршрутов GPU → GPU по графу узла из снимка `collect_env.sh`.
+
+### Обработка результатов (`analysis/`)
+- `py.sh`, `requirements.txt` — создание виртуального окружения Python с зависимостями (`numpy`, `matplotlib`, `netCDF4` и др.).
+- `results.sh` — пакетная генерация теплокарт, графиков и NetCDF-файлов по каталогу `results/`.
+- `gpu_io.py` — парсер файлов результатов (`.txt`, `.raw`, `.sprobe`, `.scpu`).
+- `gpu_heatmap.py`, `gpu_plot.py`, `gpu_netcdf.py` — построение матриц-теплокарт, графиков и экспорт в NetCDF.
+- `autothresh.py`, `p2pcheck.py` — скрипты анализа оптимального порога rendezvous и сравнения `MPI_Send` vs `MPI_Isend`.
+- `series/` (`probe.py`, `summary.py`, `figs.py`) — анализ структуры серий задержек (поиск сдвигов уровня PELT и периодичности Ломба — Скаргла).

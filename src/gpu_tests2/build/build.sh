@@ -1,6 +1,6 @@
 #!/bin/bash
 # Сборка программы gpu2 (C): bash build/build.sh (сам отправляет сборку через srun на узел с GPU).
-# Open MPI и UCX — те же, что у gpu_tests (собираются ../gpu_tests/build/build_ucx.sh и build_openmpi.sh).
+# Open MPI и UCX собираются build/build_ucx.sh и build/build_openmpi.sh.
 
 set -euo pipefail
 

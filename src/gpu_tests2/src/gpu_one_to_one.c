@@ -218,8 +218,8 @@ static void measure_pair(int rank, const Task *t, const Args *args, int via_host
 	if (is_receiver) {
 		append_raw_samples(args, src_l, dst_l, samples_us, n_samples, times);
 		fill_ack(samples_us, n_samples, ack);
-		ack[7] = (double)v_checked;
-		ack[8] = (double)v_bad;
+		ack[ACK_V_CHECKED] = (double)v_checked;
+		ack[ACK_V_BAD]     = (double)v_bad;
 	}
 	free(samples_us);
 	free(times);
@@ -300,13 +300,13 @@ void schedule_one_to_one(int rank, int nproc, const Args *args, MPI_Comm node_co
 			const int same = same_node(&t, on_my_node);
 			measure_pair(rank, &t, args, pair_via_host(&t, args, same, gpu_numa), same, &b,
 			             rank_labels, ack);
-			if (ack[6] == 1.0) memcpy(m, ack, sizeof(ack));
+			if (ack[ACK_VALID] == 1.0) memcpy(m, ack, sizeof(ack));
 		}
 		for (int p = 0; p < 2; ++p) {
 			if (peers[p] == 0) continue;
 			mpi_ok(MPI_Recv(ack, ACK_FIELDS, MPI_DOUBLE, peers[p], TAG_ACK, MPI_COMM_WORLD,
 			                MPI_STATUS_IGNORE), "MPI_Recv ack");
-			if (ack[6] == 1.0) memcpy(m, ack, sizeof(ack));
+			if (ack[ACK_VALID] == 1.0) memcpy(m, ack, sizeof(ack));
 		}
 		/* Время по системным часам ранга 0: от рассылки задания до последнего ack. */
 		times[k] = xmalloc(3 * LABEL_LEN + 96);

@@ -81,13 +81,13 @@ void help(int rank) {
 		"                  default: only UCX_TLS=^tcp, no adapter choice; Open MPI\n"
 		"                  and UCX pick the path themselves\n"
 		"  --gpus L        GPU for local ranks in order, e.g. 0,2 (default: local rank)\n"
-		"  --sys-via-host  one_to_one: pairs of GPUs of different CPUs on one node go via RAM\n"
-		"                  (the program copies through a shared RAM buffer); other pairs as the env says.\n"
-		"                  On by default for --env custom; --no-sys-via-host turns it off\n"
+		"  --sys-via-host  pairs of GPUs of different CPUs on one node go via RAM\n"
+		"                  (shared RAM buffer in one_to_one, pinned RAM + MPI in simultaneous modes);\n"
+		"                  other pairs as the env says. On by default for --env custom; --no-sys-via-host turns it off\n"
 		"  --mode M        one_to_one | all_to_all | one_to_all | all_to_one (default one_to_one)\n"
 		"  --order O       seq | random (default seq): one_to_one — order of pairs, other modes — order of rounds\n"
 		"  --seed N        seed for --order random (default 1)\n"
-		"  --cpu-log       one_to_one: CPU of sender/receiver per iteration (raw/*.scpu, *.rcpu)\n"
+		"  --cpu-log       CPU of sender/receiver per iteration (raw/*.scpu, *.rcpu)\n"
 		"  --prespin-sec S busy-spin S seconds on every rank before the first pair (round)\n"
 		"  --pin-main K    pin the main thread to the K-th CPU (from 0) of its mask after init\n"
 		"  --p2p P         one_to_one: blocking (MPI_Send/MPI_Recv, default) |\n"
@@ -264,15 +264,11 @@ Args parse_args(int argc, char **argv, int rank) {
 	if (a.iters <= 0) bad_arg(rank, "--iters must be > 0");
 	if (a.nbytes == 0) bad_arg(rank, "--bytes must be > 0");
 	if (a.nbytes > (size_t)0x7fffffff) bad_arg(rank, "--bytes must fit in int (MPI count)");
-	/* custom по умолчанию обходит прямой путь между GPU разных процессоров (NOTES.md gpu_tests);
-	   ключ работает только в one_to_one, по умолчанию в других режимах выключается молча,
-	   заданный явно — ошибка */
+	/* custom по умолчанию обходит прямой путь между GPU разных процессоров во всех режимах */
 	if (a.p2p_nonblocking && a.mode != MODE_ONE_TO_ONE)
 		bad_arg(rank, "--p2p nonblocking только для --mode one_to_one (остальные режимы и так неблокирующие)");
-	if (sys_flag == 1 && a.mode != MODE_ONE_TO_ONE)
-		bad_arg(rank, "--sys-via-host пока только для --mode one_to_one");
 	if (sys_flag == -1) {
-		a.sys_via_host     = a.env == ENV_CUSTOM && a.mode == MODE_ONE_TO_ONE;
+		a.sys_via_host     = a.env == ENV_CUSTOM;
 		a.sys_via_host_def = a.sys_via_host;
 	} else {
 		a.sys_via_host = sys_flag == 1;
@@ -388,18 +384,18 @@ void fill_ack(const double *samples, size_t n, double *ack) {
 		var /= (double)(n - 1);
 	}
 
-	ack[0] = avg;
-	ack[1] = med;
-	ack[2] = mn;
-	ack[3] = mx;
-	ack[4] = var;
-	ack[5] = sqrt(var);
-	ack[6] = 1.0; /* valid */
+	ack[ACK_AVG]   = avg;
+	ack[ACK_MED]   = med;
+	ack[ACK_MIN]   = mn;
+	ack[ACK_MAX]   = mx;
+	ack[ACK_VAR]   = var;
+	ack[ACK_STD]   = sqrt(var);
+	ack[ACK_VALID] = 1.0;
 }
 
 void print_verify_line(const char *src_label, const char *dst_label, const double *ack) {
 	out_printf("verify %s -> %s checked=%.0f bad=%.0f early=%.0f\n", src_label, dst_label,
-	           ack[7], ack[8], ack[9]);
+	           ack[ACK_V_CHECKED], ack[ACK_V_BAD], ack[ACK_V_EARLY]);
 }
 
 void print_pair_line(const char *line_name, const char *src_label, const char *dst_label,
@@ -409,14 +405,15 @@ void print_pair_line(const char *line_name, const char *src_label, const char *d
 	switch (stat) {
 	case STAT_ALL:
 		out_printf("avg_us=%.*f med_us=%.*f min_us=%.*f max_us=%.*f var_us=%.*f std_us=%.*f",
-		           d, ack[0], d, ack[1], d, ack[2], d, ack[3], d, ack[4], d, ack[5]);
+		           d, ack[ACK_AVG], d, ack[ACK_MED], d, ack[ACK_MIN], d, ack[ACK_MAX],
+		           d, ack[ACK_VAR], d, ack[ACK_STD]);
 		break;
-	case STAT_AVG: out_printf("avg_us=%.*f", d, ack[0]); break;
-	case STAT_MED: out_printf("med_us=%.*f", d, ack[1]); break;
-	case STAT_MIN: out_printf("min_us=%.*f", d, ack[2]); break;
-	case STAT_MAX: out_printf("max_us=%.*f", d, ack[3]); break;
-	case STAT_VAR: out_printf("var_us=%.*f", d, ack[4]); break;
-	case STAT_STD: out_printf("std_us=%.*f", d, ack[5]); break;
+	case STAT_AVG: out_printf("avg_us=%.*f", d, ack[ACK_AVG]); break;
+	case STAT_MED: out_printf("med_us=%.*f", d, ack[ACK_MED]); break;
+	case STAT_MIN: out_printf("min_us=%.*f", d, ack[ACK_MIN]); break;
+	case STAT_MAX: out_printf("max_us=%.*f", d, ack[ACK_MAX]); break;
+	case STAT_VAR: out_printf("var_us=%.*f", d, ack[ACK_VAR]); break;
+	case STAT_STD: out_printf("std_us=%.*f", d, ack[ACK_STD]); break;
 	}
 	out_printf("\n");
 }
@@ -462,10 +459,6 @@ int verify_ok(const void *dev, size_t n, unsigned tag) {
 	unsigned char *h = verify_scratch(n);
 	cuda_ok(cudaMemcpy(h, dev, n, cudaMemcpyDeviceToHost), "verify_ok");
 	return verify_range(h, 0, n, tag);
-}
-
-int verify_host_ok(const void *host, size_t n, unsigned tag) {
-	return verify_range((const unsigned char *)host, 0, n, tag);
 }
 
 int verify_edges_ok(const void *dev, size_t n, unsigned tag, cudaStream_t stream) {

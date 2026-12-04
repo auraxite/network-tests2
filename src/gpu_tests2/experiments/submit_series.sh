@@ -1,5 +1,4 @@
 #!/bin/bash
-# Копия ../gpu_tests/experiments/submit_series.sh для программы gpu2 (C): задания ставит submit.sh этого каталога.
 # Поставить N независимых заданий одного эксперимента друг за другом на одни и те же узлы (шаг 5 методики:
 # оценка — по нескольким независимым запускам).
 #   bash experiments/submit_series.sh modes_method 4
@@ -14,12 +13,12 @@ cd "$(dirname "$0")/.."
 
 CONF="${1:?имя эксперимента (experiments/<имя>.conf)}"
 N="${2:-4}"
-# gpu_tests2: описание эксперимента, которого здесь нет, берётся из gpu_tests
-[[ -f "experiments/${CONF}.conf" ]] || cp "../gpu_tests/experiments/${CONF}.conf" "experiments/${CONF}.conf" 2>/dev/null || true
 [[ -f "experiments/${CONF}.conf" ]] || { echo "нет experiments/${CONF}.conf" >&2; exit 1; }
 
 case "${CONF}" in
 	modes|modes_method) DEF_NTASKS=4; DEF_PER_NODE=2; DEF_TIME=00:20:00 ;;
+	modes_4gpu)         DEF_NTASKS=8; DEF_PER_NODE=4; DEF_TIME=00:30:00 ;;
+	warmup300)          DEF_NTASKS=8; DEF_PER_NODE=4; DEF_TIME=00:15:00 ;;
 	autothresh_method)  DEF_NTASKS=8; DEF_PER_NODE=4; DEF_TIME=00:50:00 ;;
 	warmup_method)      DEF_NTASKS=4; DEF_PER_NODE=2; DEF_TIME=00:06:00 ;;
 	autotransport_method) DEF_NTASKS=8; DEF_PER_NODE=4; DEF_TIME=00:40:00 ;;

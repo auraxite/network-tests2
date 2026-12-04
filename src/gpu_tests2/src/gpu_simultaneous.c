@@ -16,16 +16,31 @@ static int active(Mode mode, int root, int src, int dst) {
 typedef struct {
 	int          rank, nproc;
 	const Args  *args;
+	const int   *on_my_node;
+	const int   *gpu_numa;
 	char        *d_send, *d_recv;
+	char        *h_send;         /* --sys-via-host: закреплённый буфер отправки в RAM */
 	char       **recv_dev;       /* буфер приёма в памяти GPU на каждого соседа */
+	char       **recv_host;      /* --sys-via-host: закреплённый буфер приёма в RAM для sys-пар */
 	double     **samples;        /* samples[src][i] */
+	double     **times;          /* times[src][i]: системное время начала итерации */
+	double     **rcpu;           /* --cpu-log: CPU получателя на каждой итерации */
+	double     **scpu;           /* --cpu-log: CPU отправителя на каждой итерации */
 	size_t      *n_samples;
+	size_t      *n_scpu;
 	long        *v_checked, *v_bad, *v_early;
 	cudaStream_t v_stream;
 	long         iteration;      /* общий счётчик итераций: одинаков на всех рангах */
 	MPI_Request *recv, *send;
 	int         *got;
 } State;
+
+static int is_sys_pair(const State *s, int src, int dst) {
+	if (!s->args->sys_via_host) return 0;
+	if (!s->on_my_node[src] || !s->on_my_node[dst]) return 0;
+	const int a = s->gpu_numa[src], b = s->gpu_numa[dst];
+	return a >= 0 && b >= 0 && a != b;
+}
 
 static void one_iteration(State *s, int root, int measure) {
 	const Args *args  = s->args;
@@ -42,8 +57,10 @@ static void one_iteration(State *s, int root, int measure) {
 		if (sends) verify_fill(s->d_send, args->nbytes, verify_tag(it, rank, 0));
 		cuda_ok(cudaMemset(s->d_recv, 0, args->nbytes), "verify: cudaMemset(d_recv)");
 		for (int src = 0; src < nproc; ++src)
-			if (active(args->mode, root, src, rank))
+			if (active(args->mode, root, src, rank)) {
 				cuda_ok(cudaMemset(s->recv_dev[src], 0, args->nbytes), "verify: cudaMemset(recv)");
+				if (s->recv_host[src]) memset(s->recv_host[src], 0, args->nbytes);
+			}
 	}
 	for (int i = 0; i < nproc; ++i) {
 		s->recv[i] = MPI_REQUEST_NULL;
@@ -55,19 +72,49 @@ static void one_iteration(State *s, int root, int measure) {
 	for (int src = 0; src < nproc; ++src) {
 		if (!active(args->mode, root, src, rank)) continue;
 		++expected;
-		mpi_ok(MPI_Irecv(s->recv_dev[src], count, MPI_BYTE, src, pair_tag(src, rank, nproc),
+		void *rbuf = s->recv_host[src] ? (void *)s->recv_host[src] : (void *)s->recv_dev[src];
+		mpi_ok(MPI_Irecv(rbuf, count, MPI_BYTE, src, pair_tag(src, rank, nproc),
 		                 MPI_COMM_WORLD, &s->recv[src]), "MPI_Irecv");
 	}
 
 	/* Общий старт итерации. Без барьера ранги расходятся по фазе, и в замер попадает
 	   ожидание старта отправителя. Приёмы уже выставлены, поэтому барьер не задерживает передачу. */
 	mpi_ok(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(iteration)");
+	if (measure) {
+		const double ts  = epoch_now();
+		const double cpu = args->cpu_log ? current_cpu() : 0.0;
+		for (int src = 0; src < nproc; ++src) {
+			if (!active(args->mode, root, src, rank)) continue;
+			const size_t idx = s->n_samples[src];
+			s->times[src][idx] = ts;
+			if (s->rcpu) s->rcpu[src][idx] = cpu;
+		}
+		if (s->scpu)
+			for (int dst = 0; dst < nproc; ++dst)
+				if (active(args->mode, root, rank, dst))
+					s->scpu[dst][s->n_scpu[dst]++] = cpu;
+	}
 	const double t0 = measure ? MPI_Wtime() : 0.0;
 
+	/* Сначала запускаем не-sys отправки (из VRAM), чтобы они не ждали копию D2H для sys-пар. */
+	int has_sys_dst = 0;
 	for (int dst = 0; dst < nproc; ++dst) {
 		if (!active(args->mode, root, rank, dst)) continue;
+		if (is_sys_pair(s, rank, dst)) {
+			has_sys_dst = 1;
+			continue;
+		}
 		mpi_ok(MPI_Isend(s->d_send, count, MPI_BYTE, dst, pair_tag(rank, dst, nproc),
 		                 MPI_COMM_WORLD, &s->send[dst]), "MPI_Isend device");
+	}
+	if (has_sys_dst) {
+		cuda_ok(cudaMemcpy(s->h_send, s->d_send, args->nbytes, cudaMemcpyDeviceToHost),
+		        "D2H(sys-via-host)");
+		for (int dst = 0; dst < nproc; ++dst) {
+			if (!active(args->mode, root, rank, dst) || !is_sys_pair(s, rank, dst)) continue;
+			mpi_ok(MPI_Isend(s->h_send, count, MPI_BYTE, dst, pair_tag(rank, dst, nproc),
+			                 MPI_COMM_WORLD, &s->send[dst]), "MPI_Isend host(sys)");
+		}
 	}
 
 	for (int done = 0; done < expected; ++done) {
@@ -77,6 +124,9 @@ static void one_iteration(State *s, int root, int measure) {
 		if (idx == MPI_UNDEFINED) break;
 		const int src = idx;
 		if (check) mpi_ok(MPI_Get_count(&st, MPI_BYTE, &s->got[src]), "MPI_Get_count");
+		if (s->recv_host[src])
+			cuda_ok(cudaMemcpy(s->recv_dev[src], s->recv_host[src], args->nbytes,
+			                   cudaMemcpyHostToDevice), "H2D(sys-via-host)");
 		/* Данные уже в recv_dev[src]; синхронизация устройства здесь намеренно не делается:
 		   она ждала бы и чужие передачи (NOTES.md gpu_tests). */
 		if (measure)
@@ -101,8 +151,8 @@ static void one_iteration(State *s, int root, int measure) {
 
 /* Замеры на этом ранге как на получателе. row (nproc * ACK_FIELDS): элемент src — статистики
    пары (src, rank), свой элемент помечен valid = 1. */
-static void run_simultaneous(int rank, int nproc, const Args *args, char **rank_labels,
-                             double *row) {
+static void run_simultaneous(int rank, int nproc, const Args *args, const int *on_my_node,
+                             char **rank_labels, const int *gpu_numa, double *row) {
 	DBG_LOG(rank, args, "%s RUN_BEGIN bytes=%zu env=%s", mode_to_string(args->mode), args->nbytes,
 	        env_to_string(args->env));
 
@@ -111,23 +161,41 @@ static void run_simultaneous(int rank, int nproc, const Args *args, char **rank_
 	s.rank = rank;
 	s.nproc = nproc;
 	s.args = args;
+	s.on_my_node = on_my_node;
+	s.gpu_numa = gpu_numa;
 	cuda_ok(cudaMalloc((void **)&s.d_send, args->nbytes), "cudaMalloc(d_send)");
 	cuda_ok(cudaMalloc((void **)&s.d_recv, args->nbytes), "cudaMalloc(d_recv)");
 	cuda_ok(cudaMemset(s.d_send, 0xAA, args->nbytes), "cudaMemset");
 	s.recv_dev  = xcalloc((size_t)nproc, sizeof(char *));
+	s.recv_host = xcalloc((size_t)nproc, sizeof(char *));
 	s.samples   = xcalloc((size_t)nproc, sizeof(double *));
+	s.times     = xcalloc((size_t)nproc, sizeof(double *));
+	s.rcpu      = args->cpu_log ? xcalloc((size_t)nproc, sizeof(double *)) : NULL;
+	s.scpu      = args->cpu_log ? xcalloc((size_t)nproc, sizeof(double *)) : NULL;
 	s.n_samples = xcalloc((size_t)nproc, sizeof(size_t));
+	s.n_scpu    = xcalloc((size_t)nproc, sizeof(size_t));
 	s.v_checked = xcalloc((size_t)nproc, sizeof(long));
 	s.v_bad     = xcalloc((size_t)nproc, sizeof(long));
 	s.v_early   = xcalloc((size_t)nproc, sizeof(long));
 	s.recv      = xcalloc((size_t)nproc, sizeof(MPI_Request));
 	s.send      = xcalloc((size_t)nproc, sizeof(MPI_Request));
 	s.got       = xcalloc((size_t)nproc, sizeof(int));
+	int any_sys = 0;
 	for (int peer = 0; peer < nproc; ++peer) {
 		if (peer == rank) continue;
 		cuda_ok(cudaMalloc((void **)&s.recv_dev[peer], args->nbytes), "cudaMalloc(recv_dev)");
+		if (is_sys_pair(&s, peer, rank)) {
+			cuda_ok(cudaMallocHost((void **)&s.recv_host[peer], args->nbytes), "cudaMallocHost(recv_host)");
+			any_sys = 1;
+		}
+		if (is_sys_pair(&s, rank, peer)) any_sys = 1;
 		s.samples[peer] = xmalloc((size_t)args->iters * sizeof(double));
+		s.times[peer]   = xmalloc((size_t)args->iters * sizeof(double));
+		if (s.rcpu) s.rcpu[peer] = xmalloc((size_t)args->iters * sizeof(double));
+		if (s.scpu) s.scpu[peer] = xmalloc((size_t)args->iters * sizeof(double));
 	}
+	if (any_sys)
+		cuda_ok(cudaMallocHost((void **)&s.h_send, args->nbytes), "cudaMallocHost(h_send)");
 	/* --verify: свой неблокирующий поток для чтения краёв сообщения в момент отметки времени */
 	if (args->verify)
 		cuda_ok(cudaStreamCreateWithFlags(&s.v_stream, cudaStreamNonBlocking), "verify stream");
@@ -180,32 +248,45 @@ static void run_simultaneous(int rank, int nproc, const Args *args, char **rank_
 		double *ack = row + (size_t)src * ACK_FIELDS;
 		for (int i = 0; i < ACK_FIELDS; ++i) ack[i] = 0.0;
 		if (src == rank) {
-			ack[6] = 1.0;
+			ack[ACK_VALID] = 1.0;
 			continue;
 		}
 		append_raw_samples(args, rank_labels[src], rank_labels[rank], s.samples[src],
-		                   s.n_samples[src], NULL);
+		                   s.n_samples[src], s.times[src]);
+		if (s.rcpu)
+			append_raw_series(args, rank_labels[src], rank_labels[rank], s.rcpu[src],
+			                  s.n_samples[src], ".rcpu", 0);
+		if (s.scpu)
+			append_raw_series(args, rank_labels[rank], rank_labels[src], s.scpu[src],
+			                  s.n_scpu[src], ".scpu", 0);
 		fill_ack(s.samples[src], s.n_samples[src], ack);
-		ack[7] = (double)s.v_checked[src];
-		ack[8] = (double)s.v_bad[src];
-		ack[9] = (double)s.v_early[src];
+		ack[ACK_V_CHECKED] = (double)s.v_checked[src];
+		ack[ACK_V_BAD]     = (double)s.v_bad[src];
+		ack[ACK_V_EARLY]   = (double)s.v_early[src];
 	}
 
 	if (s.v_stream) cudaStreamDestroy(s.v_stream);
 	for (int peer = 0; peer < nproc; ++peer) {
+		if (s.recv_host[peer]) cudaFreeHost(s.recv_host[peer]);
 		if (s.recv_dev[peer]) cudaFree(s.recv_dev[peer]);
 		free(s.samples[peer]);
+		free(s.times[peer]);
+		if (s.rcpu) free(s.rcpu[peer]);
+		if (s.scpu) free(s.scpu[peer]);
 	}
+	if (s.h_send) cudaFreeHost(s.h_send);
 	cudaFree(s.d_send);
 	cudaFree(s.d_recv);
-	free(s.recv_dev); free(s.samples); free(s.n_samples);
+	free(s.recv_host); free(s.recv_dev); free(s.samples); free(s.times);
+	free(s.rcpu); free(s.scpu); free(s.n_samples); free(s.n_scpu);
 	free(s.v_checked); free(s.v_bad); free(s.v_early);
 	free(s.recv); free(s.send); free(s.got);
 	free(order);
 	DBG_LOG(rank, args, "%s RUN_DONE", mode_to_string(args->mode));
 }
 
-void schedule_simultaneous(int rank, int nproc, const Args *args, char **rank_labels) {
+void schedule_simultaneous(int rank, int nproc, const Args *args, const int *on_my_node,
+                           char **rank_labels, const int *gpu_numa) {
 	if (rank == 0)
 		out_printf("Order: %s seed=%u prespin_sec=%g probe=%d verify=%d\n",
 		           args->random_order ? "random" : "seq", args->seed, args->prespin_sec,
@@ -213,7 +294,7 @@ void schedule_simultaneous(int rank, int nproc, const Args *args, char **rank_la
 	const double t0 = MPI_Wtime();
 	const size_t row_len = (size_t)nproc * ACK_FIELDS;
 	double *row = xmalloc(row_len * sizeof(double));
-	run_simultaneous(rank, nproc, args, rank_labels, row);
+	run_simultaneous(rank, nproc, args, on_my_node, rank_labels, gpu_numa, row);
 
 	/* Сбор после всех замеров: строка ранга dst — его статистики по источникам. */
 	double *all = rank == 0 ? xmalloc((size_t)nproc * row_len * sizeof(double)) : NULL;
@@ -230,7 +311,7 @@ void schedule_simultaneous(int rank, int nproc, const Args *args, char **rank_la
 		for (int src = 0; src < nproc; ++src)
 			for (int dst = 0; dst < nproc; ++dst) {
 				const double *ack = all + ((size_t)dst * nproc + src) * ACK_FIELDS;
-				if (src != dst && ack[7] > 0)
+				if (src != dst && ack[ACK_V_CHECKED] > 0)
 					print_verify_line(rank_labels[src], rank_labels[dst], ack);
 			}
 
