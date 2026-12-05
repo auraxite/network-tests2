@@ -4,11 +4,10 @@
 #include <string.h>
 
 enum {
-	TAG_TASK         = 1,
-	TAG_ACK          = 2,
-	TAG_DATA         = 0,
-	RDV_TAG_FORWARD  = 42,
-	RDV_TAG_BACKWARD = 43
+	TAG_TASK      = 1,
+	TAG_ACK       = 2,
+	TAG_DATA      = 0,
+	TAG_PAIR_COMM = 42
 };
 
 /* Буферы ранга: выделяются один раз на весь режим, а не на каждую пару. */
@@ -34,17 +33,19 @@ static int pair_via_host(const Task *t, const Args *args, int same, const int *g
 	return a >= 0 && b >= 0 && a != b;
 }
 
-/* Пустое сообщение туда и обратно: держит отправителя и получателя в одной фазе. */
-static void rendezvous(int is_sender, int peer) {
-	char dummy = 0;
-	if (is_sender)
-		mpi_ok(MPI_Sendrecv(&dummy, 0, MPI_BYTE, peer, RDV_TAG_FORWARD, &dummy, 0, MPI_BYTE, peer,
-		                    RDV_TAG_BACKWARD, MPI_COMM_WORLD, MPI_STATUS_IGNORE),
-		       "Sendrecv rendezvous(sender)");
-	else
-		mpi_ok(MPI_Sendrecv(&dummy, 0, MPI_BYTE, peer, RDV_TAG_BACKWARD, &dummy, 0, MPI_BYTE, peer,
-		                    RDV_TAG_FORWARD, MPI_COMM_WORLD, MPI_STATUS_IGNORE),
-		       "Sendrecv rendezvous(receiver)");
+/* Коммуникатор из двух рангов пары: коллективен только по этой паре (остальные ранги не
+   затрагиваются) и позволяет синхронизировать отправителя и получателя через MPI_Barrier. */
+static MPI_Comm create_pair_comm(int src_rank, int dst_rank) {
+	MPI_Group world_grp = MPI_GROUP_NULL, pair_grp = MPI_GROUP_NULL;
+	MPI_Comm  pair_comm = MPI_COMM_NULL;
+	const int ranks[2]  = {src_rank, dst_rank};
+	mpi_ok(MPI_Comm_group(MPI_COMM_WORLD, &world_grp), "MPI_Comm_group");
+	mpi_ok(MPI_Group_incl(world_grp, 2, ranks, &pair_grp), "MPI_Group_incl(pair)");
+	mpi_ok(MPI_Comm_create_group(MPI_COMM_WORLD, pair_grp, TAG_PAIR_COMM, &pair_comm),
+	       "MPI_Comm_create_group(pair)");
+	MPI_Group_free(&pair_grp);
+	MPI_Group_free(&world_grp);
+	return pair_comm;
 }
 
 /* Блокирующие MPI_Send/MPI_Recv или (--p2p nonblocking) MPI_Isend/MPI_Irecv + MPI_Wait.
@@ -76,22 +77,22 @@ static void p2p_recv(void *buf, int count, int src, int nonblocking, const char 
 }
 
 /* Одна передача src -> dst. Вызывается и отправителем, и получателем. */
-static void transfer_once(const Task *t, int is_sender, int via_host, int same, size_t nbytes,
-                          Buffers *b, int nonblocking, int verify) {
+static void transfer_once(const Task *t, MPI_Comm pair_comm, int is_sender, int via_host, int same,
+                          size_t nbytes, Buffers *b, int nonblocking, int verify) {
 	const int count = (int)nbytes;
 	int *got = verify ? &b->got_count : NULL;
 	b->got_count = count;   /* путь через общую память длину не проверяет: копируется ровно count */
 
-	/* --sys-via-host внутри узла: копия GPU -> общий буфер у отправителя, сигнал готовности,
+	/* --sys-via-host внутри узла: копия GPU -> общий буфер у отправителя, барьер готовности,
 	   копия общий буфер -> GPU у получателя. */
 	if (via_host && same && b->shared_buf) {
 		if (is_sender) {
 			cuda_ok(cudaMemcpy(b->shared_buf, b->d_send, nbytes, cudaMemcpyDeviceToHost),
 			        "D2H(shared)");
 			shared_window_sync(&b->shared);
-			rendezvous(1, t->dst_rank);
+			mpi_ok(MPI_Barrier(pair_comm), "MPI_Barrier(shared)");
 		} else {
-			rendezvous(0, t->src_rank);
+			mpi_ok(MPI_Barrier(pair_comm), "MPI_Barrier(shared)");
 			shared_window_sync(&b->shared);
 			cuda_ok(cudaMemcpy(b->d_recv, b->shared_buf, nbytes, cudaMemcpyHostToDevice),
 			        "H2D(shared)");
@@ -159,8 +160,11 @@ static void measure_pair(int rank, const Task *t, const Args *args, int via_host
 	ProbeResult before = {0.0, 0.0};
 	if (args->probe) before = cpu_probe();
 
+	MPI_Comm pair_comm = create_pair_comm(t->src_rank, t->dst_rank);
+
 	for (int i = 0; i < args->warmup; ++i)
-		transfer_once(t, is_sender, via_host, same, args->nbytes, b, args->p2p_nonblocking, 0);
+		transfer_once(t, pair_comm, is_sender, via_host, same, args->nbytes, b,
+		              args->p2p_nonblocking, 0);
 
 	const size_t n_it = (size_t)args->iters;
 	long    v_checked = 0, v_bad = 0;
@@ -168,7 +172,6 @@ static void measure_pair(int rank, const Task *t, const Args *args, int via_host
 	double *times      = is_receiver ? xmalloc(n_it * sizeof(double)) : NULL;
 	double *cpus       = args->cpu_log ? xmalloc(n_it * sizeof(double)) : NULL;   /* обе стороны */
 	size_t  n_samples  = 0;
-	const int peer = is_sender ? t->dst_rank : t->src_rank;
 
 	for (int i = 0; i < args->iters; ++i) {
 		unsigned tag = 0;
@@ -183,14 +186,14 @@ static void measure_pair(int rank, const Task *t, const Args *args, int via_host
 				if (b->h_buf) memset(b->h_buf, 0, args->nbytes);
 			}
 		}
-		/* Синхронизация пары перед каждой измеряемой передачей, в том числе первой (после
-		   прогрева): передача начинается у обоих одновременно. */
-		rendezvous(is_sender, peer);
+		/* Синхронизация пары барьером перед каждой измеряемой передачей, в том числе первой
+		   (после прогрева): передача начинается у обоих одновременно. */
+		mpi_ok(MPI_Barrier(pair_comm), "MPI_Barrier(pair)");
 		if (is_receiver) times[i] = epoch_now();
 		if (cpus) cpus[i] = current_cpu();
 		const double t0 = MPI_Wtime();
-		transfer_once(t, is_sender, via_host, same, args->nbytes, b, args->p2p_nonblocking,
-		              args->verify);
+		transfer_once(t, pair_comm, is_sender, via_host, same, args->nbytes, b,
+		              args->p2p_nonblocking, args->verify);
 		const double t1 = MPI_Wtime();
 		if (is_receiver) {
 			samples_us[n_samples++] = (t1 - t0) * 1e6;
@@ -221,6 +224,7 @@ static void measure_pair(int rank, const Task *t, const Args *args, int via_host
 		ack[ACK_V_CHECKED] = (double)v_checked;
 		ack[ACK_V_BAD]     = (double)v_bad;
 	}
+	mpi_ok(MPI_Comm_free(&pair_comm), "MPI_Comm_free(pair)");
 	free(samples_us);
 	free(times);
 	free(cpus);
