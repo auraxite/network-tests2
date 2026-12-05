@@ -49,7 +49,7 @@
 ```
 bash build/build_ucx.sh                # один раз: UCX в ~/opt
 bash build/build_openmpi.sh            # один раз: Open MPI с UCX, CUDA и правкой pml ucx
-bash build/build.sh                    # программа gpu2-ucx-<версия> здесь (через srun на узле с GPU)
+bash build/build.sh                    # программа gpu_benchmark здесь (версия UCX выводится при сборке и в шапке замеров)
 bash analysis/py.sh                    # один раз: .venv с зависимостями обработки
 bash submit.sh task.sbatch host_proto  # таблицы протоколов UCX в host и custom (см. experiments/host_proto.conf)
 bash submit.sh task.sbatch main        # основной эксперимент (experiments/main.conf)
@@ -76,7 +76,7 @@ bash analysis/results.sh               # теплокарты и NetCDF по res
 - `gpu_common.c`, `gpu_common.h` — общие утилиты: разбор аргументов, расчёт статистик (`fill_ack`), печать результатов и запись `.raw`/`.sprobe`/`.scpu`, проверка данных (`--verify`), привязка потока (`--pin-main`), генератор случайных чисел и тесты CPU (`core_ns`, `l3_ns`), общее окно в RAM (`MPI_Win_allocate_shared`).
 
 ### Сборка (`build/`)
-- `build.sh` — компиляция программы `gpu2-ucx-<версия>` через `srun` на GPU-узле с автоопределением переменной UCX для буферов фрагментов.
+- `build.sh` — компиляция программы `gpu_benchmark` через `srun` на GPU-узле с автоопределением переменной UCX для буферов фрагментов.
 - `build_ucx.sh`, `_ucx_build_job.sh` — скачивание и сборка UCX с поддержкой CUDA в `~/opt`.
 - `build_openmpi.sh`, `_openmpi_build_job.sh` — сборка Open MPI с поддержкой UCX, CUDA, Slurm/PMIx и правкой публикации адреса UCX.
 

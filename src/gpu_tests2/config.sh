@@ -17,5 +17,5 @@ else
 	OMPI_PATH="${OMPI_PATH:-$HOME/opt/openmpi-$OMPI_VERSION-ucx-$UCX_VERSION}"
 fi
 # Программа измерений на C (gpu_tests2): своя для каждой версии UCX
-GPU_BIN="${GPU2_BIN:-gpu2-ucx-$UCX_VERSION}"
+GPU_BIN="${GPU2_BIN:-gpu_benchmark}"
 CUDA_PATH="${CUDA_PATH:-/usr/local/cuda}"
