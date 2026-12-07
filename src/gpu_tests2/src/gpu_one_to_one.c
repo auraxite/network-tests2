@@ -173,6 +173,10 @@ static void measure_pair(int rank, const Task *t, const Args *args, int via_host
 	double *cpus       = args->cpu_log ? xmalloc(n_it * sizeof(double)) : NULL;   /* обе стороны */
 	size_t  n_samples  = 0;
 
+	RttSync rs;
+	if (args->sync_mode == SYNC_RTT)
+		rtt_sync_init(&rs, pair_comm, rtt_window_sec(args));
+
 	for (int i = 0; i < args->iters; ++i) {
 		unsigned tag = 0;
 		if (args->verify) {
@@ -186,9 +190,11 @@ static void measure_pair(int rank, const Task *t, const Args *args, int via_host
 				if (b->h_buf) memset(b->h_buf, 0, args->nbytes);
 			}
 		}
-		/* Синхронизация пары барьером перед каждой измеряемой передачей, в том числе первой
-		   (после прогрева): передача начинается у обоих одновременно. */
-		mpi_ok(MPI_Barrier(pair_comm), "MPI_Barrier(pair)");
+		/* Синхронизация пары перед каждой измеряемой передачей. */
+		if (args->sync_mode == SYNC_RTT)
+			rtt_sync_wait(&rs, i);
+		else
+			mpi_ok(MPI_Barrier(pair_comm), "MPI_Barrier(pair)");
 		if (is_receiver) times[i] = epoch_now();
 		if (cpus) cpus[i] = current_cpu();
 		const double t0 = MPI_Wtime();
@@ -209,6 +215,10 @@ static void measure_pair(int rank, const Task *t, const Args *args, int via_host
 			}
 		}
 	}
+
+	if (args->sync_mode == SYNC_RTT && rs.misses > 0)
+		DBG_LOG(rank, args, "RTT_MISSES src=%d dst=%d misses=%ld/%d", t->src_rank, t->dst_rank,
+		        rs.misses, args->iters);
 
 	const char *src_l = rank_labels[t->src_rank], *dst_l = rank_labels[t->dst_rank];
 	if (cpus)

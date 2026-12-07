@@ -204,6 +204,12 @@ Args parse_args(int argc, char **argv, int rank) {
 	a.save_raw_samples = 1;
 	a.seed             = 1;
 	a.pin_main         = -1;
+	{
+		const char *env_sync = getenv("GPU_SYNC");
+		if (env_sync && !strcmp(env_sync, "rtt")) a.sync_mode = SYNC_RTT;
+		const char *env_win = getenv("GPU_RTT_WINDOW_US");
+		if (env_win && *env_win) a.rtt_window_us = atof(env_win);
+	}
 
 	for (int i = 1; i < argc; ++i) {
 		const char *s = argv[i];
@@ -253,6 +259,14 @@ Args parse_args(int argc, char **argv, int rank) {
 			a.n_gpus = parse_gpu_list(next_arg(argc, argv, &i, s, rank), a.gpus, MAX_GPUS_ARG);
 			if (a.n_gpus == 0)
 				bad_arg(rank, "--gpus: список номеров через запятую, например 0,2");
+		} else if (!strcmp(s, "--sync")) {
+			const char *v = next_arg(argc, argv, &i, s, rank);
+			if (!strcmp(v, "barrier")) a.sync_mode = SYNC_BARRIER;
+			else if (!strcmp(v, "rtt")) a.sync_mode = SYNC_RTT;
+			else bad_arg(rank, "unknown --sync: %s (use barrier|rtt)", v);
+		} else if (!strcmp(s, "--rtt-window-us")) {
+			a.rtt_window_us = atof(next_arg(argc, argv, &i, s, rank));
+			if (a.rtt_window_us < 0.0) bad_arg(rank, "--rtt-window-us must be >= 0");
 		} else if (!strcmp(s, "--help") || !strcmp(s, "-h")) {
 			help(rank);
 			mpi_ok(MPI_Finalize(), "MPI_Finalize");
@@ -713,4 +727,73 @@ void shared_window_free(SharedHostWindow *w) {
 	w->n_registered = 0;
 	if (w->win != MPI_WIN_NULL)
 		mpi_ok(MPI_Win_free(&w->win), "MPI_Win_free");
+}
+
+/* ------------------------------------------------------------------ */
+/* Синхронизация по расписанию с калибровкой смещения часов через RTT  */
+/* ------------------------------------------------------------------ */
+
+#define RTT_CAL_ITERS 200
+#define RTT_CAL_TAG   7701
+
+double rtt_window_sec(const Args *args) {
+	if (args->rtt_window_us > 0.0)
+		return args->rtt_window_us * 1e-6;
+	if (args->nbytes <= 65536u)
+		return 500e-6;    /* 500 мкс для малых и средних сообщений */
+	if (args->nbytes <= 524288u)
+		return 2000e-6;   /* 2 мс */
+	return 8000e-6;       /* 8 мс для крупных сообщений */
+}
+
+void rtt_sync_init(RttSync *rs, MPI_Comm comm, double window_s) {
+	int cr = 0, cs = 0;
+	mpi_ok(MPI_Comm_rank(comm, &cr), "rtt: MPI_Comm_rank");
+	mpi_ok(MPI_Comm_size(comm, &cs), "rtt: MPI_Comm_size");
+	memset(rs, 0, sizeof(*rs));
+	rs->window = window_s;
+
+	if (cr == 0) {
+		rs->delta = 0.0;
+		for (int p = 1; p < cs; ++p) {
+			double min_rtt = 1e30, best_delta = 0.0;
+			for (int k = 0; k < RTT_CAL_ITERS; ++k) {
+				const double t_send = MPI_Wtime();
+				double t_peer = 0.0;
+				mpi_ok(MPI_Send(&t_send, 1, MPI_DOUBLE, p, RTT_CAL_TAG, comm), "rtt: Send");
+				mpi_ok(MPI_Recv(&t_peer, 1, MPI_DOUBLE, p, RTT_CAL_TAG, comm, MPI_STATUS_IGNORE),
+				       "rtt: Recv");
+				const double t_recv = MPI_Wtime();
+				const double rtt = t_recv - t_send;
+				if (rtt < min_rtt) {
+					min_rtt = rtt;
+					best_delta = t_peer - (t_send + 0.5 * rtt);
+				}
+			}
+			mpi_ok(MPI_Send(&best_delta, 1, MPI_DOUBLE, p, RTT_CAL_TAG + 1, comm), "rtt: Send delta");
+		}
+	} else {
+		for (int k = 0; k < RTT_CAL_ITERS; ++k) {
+			double dummy = 0.0;
+			mpi_ok(MPI_Recv(&dummy, 1, MPI_DOUBLE, 0, RTT_CAL_TAG, comm, MPI_STATUS_IGNORE),
+			       "rtt: Recv");
+			const double t_now = MPI_Wtime();
+			mpi_ok(MPI_Send(&t_now, 1, MPI_DOUBLE, 0, RTT_CAL_TAG, comm), "rtt: Send");
+		}
+		mpi_ok(MPI_Recv(&rs->delta, 1, MPI_DOUBLE, 0, RTT_CAL_TAG + 1, comm, MPI_STATUS_IGNORE),
+		       "rtt: Recv delta");
+	}
+
+	mpi_ok(MPI_Barrier(comm), "rtt: MPI_Barrier(start)");
+	double t0 = 0.0;
+	if (cr == 0) t0 = MPI_Wtime() + 0.005;   /* 5 мс запас на рассылку Bcast */
+	mpi_ok(MPI_Bcast(&t0, 1, MPI_DOUBLE, 0, comm), "rtt: MPI_Bcast(t0)");
+	rs->t0 = t0;
+}
+
+void rtt_sync_wait(RttSync *rs, int iter) {
+	const double target = rs->t0 + (double)iter * rs->window;
+	if (MPI_Wtime() - rs->delta > target)
+		++rs->misses;
+	while (MPI_Wtime() - rs->delta < target) {}
 }

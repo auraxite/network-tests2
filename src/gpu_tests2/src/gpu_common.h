@@ -19,6 +19,7 @@ int  mpi_cuda_aware(void);
 typedef enum { ENV_CUSTOM, ENV_HOST, ENV_DEFAULT } Env;
 typedef enum { STAT_ALL, STAT_AVG, STAT_MED, STAT_MIN, STAT_MAX, STAT_STD, STAT_VAR } StatOut;
 typedef enum { MODE_ONE_TO_ONE, MODE_ALL_TO_ALL, MODE_ONE_TO_ALL, MODE_ALL_TO_ONE } Mode;
+typedef enum { SYNC_BARRIER, SYNC_RTT } SyncMode;
 
 /* ack (10 чисел):
      [0] avg_us  [1] med_us  [2] min_us  [3] max_us
@@ -63,6 +64,8 @@ typedef struct {
 	int         sys_via_host_def;    /* включено по умолчанию (custom, one_to_one), а не ключом */
 	int         p2p_nonblocking;     /* one_to_one: --p2p nonblocking */
 	int         verify;              /* --verify */
+	SyncMode    sync_mode;           /* --sync barrier|rtt */
+	double      rtt_window_us;       /* --rtt-window-us: шаг слота (0 — авто) */
 } Args;
 
 /* Задание пары для one_to_one: рассылается рангом 0 как MPI_BYTE. */
@@ -162,6 +165,18 @@ void  shared_window_create(SharedHostWindow *w, MPI_Comm node_comm, size_t my_by
 char *shared_window_segment(SharedHostWindow *w, int local_rank, size_t need);
 void  shared_window_sync(const SharedHostWindow *w);
 void  shared_window_free(SharedHostWindow *w);
+
+/* Синхронизация по расписанию с калибровкой смещения часов через RTT (метод Волчанинова). */
+typedef struct {
+	double delta;   /* local_time - root_time, сек */
+	double t0;      /* старт нулевой итерации по часам корня, сек */
+	double window;  /* шаг между слотами, сек */
+	long   misses;  /* число итераций, опоздавших к своему слоту */
+} RttSync;
+
+double rtt_window_sec(const Args *args);
+void   rtt_sync_init(RttSync *rs, MPI_Comm comm, double window_s);
+void   rtt_sync_wait(RttSync *rs, int iter);
 
 /* Выделение памяти с аварийным выходом при нехватке. */
 void *xmalloc(size_t n);

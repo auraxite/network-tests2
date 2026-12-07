@@ -42,7 +42,7 @@ static int is_sys_pair(const State *s, int src, int dst) {
 	return a >= 0 && b >= 0 && a != b;
 }
 
-static void one_iteration(State *s, int root, int measure) {
+static void one_iteration(State *s, int root, int measure, RttSync *rs, int iter) {
 	const Args *args  = s->args;
 	const int   nproc = s->nproc, rank = s->rank;
 	const int   count = (int)args->nbytes;
@@ -77,9 +77,11 @@ static void one_iteration(State *s, int root, int measure) {
 		                 MPI_COMM_WORLD, &s->recv[src]), "MPI_Irecv");
 	}
 
-	/* Общий старт итерации. Без барьера ранги расходятся по фазе, и в замер попадает
-	   ожидание старта отправителя. Приёмы уже выставлены, поэтому барьер не задерживает передачу. */
-	mpi_ok(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(iteration)");
+	/* Общий старт итерации. Приёмы уже выставлены, поэтому синхронизация не задерживает передачу. */
+	if (measure && rs)
+		rtt_sync_wait(rs, iter);
+	else
+		mpi_ok(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(iteration)");
 	if (measure) {
 		const double ts  = epoch_now();
 		const double cpu = args->cpu_log ? current_cpu() : 0.0;
@@ -224,9 +226,18 @@ static void run_simultaneous(int rank, int nproc, const Args *args, const int *o
 		const int root = order[ri];
 		ProbeResult before = {0.0, 0.0};
 		if (args->probe) before = cpu_probe();
-		for (int i = 0; i < args->warmup; ++i) one_iteration(&s, root, 0);
-		mpi_ok(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(iters)");
-		for (int i = 0; i < args->iters; ++i) one_iteration(&s, root, 1);
+		for (int i = 0; i < args->warmup; ++i) one_iteration(&s, root, 0, NULL, i);
+		RttSync rs;
+		RttSync *rs_ptr = NULL;
+		if (args->sync_mode == SYNC_RTT) {
+			rtt_sync_init(&rs, MPI_COMM_WORLD, rtt_window_sec(args));
+			rs_ptr = &rs;
+		} else {
+			mpi_ok(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(iters)");
+		}
+		for (int i = 0; i < args->iters; ++i) one_iteration(&s, root, 1, rs_ptr, i);
+		if (rs_ptr && rs.misses > 0)
+			DBG_LOG(rank, args, "RTT_MISSES round=%d misses=%ld/%d", ri, rs.misses, args->iters);
 		if (args->probe) {
 			const ProbeResult after = cpu_probe();
 			const double v[4] = {before.core_ns, before.l3_ns, after.core_ns, after.l3_ns};

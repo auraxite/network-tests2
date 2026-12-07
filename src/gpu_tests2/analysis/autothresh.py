@@ -12,7 +12,8 @@
   2. Лучший порог по измерению — наименьший размер m*, начиная с которого rndv не медленнее eager на всех
      бо́льших размерах сетки. Точное место пересечения оценивается линейной интерполяцией log(rndv/eager)
      по log(размер) между соседними точками.
-  3. Порог, который выбирает UCX, — первый размер, на котором кривая auto ближе к rndv, чем к eager.
+  3. Порог, который выбирает UCX в режиме auto, — считывается напрямую из логов протоколов UCX
+     (ucx/*proto_* при UCX_PROTO_INFO=y): нижняя граница первого диапазона rendezvous.
   4. Выигрыш — на размерах между двумя порогами: во сколько раз auto медленнее лучшего из eager и rndv.
 
 Пары GPU разных процессоров одного узла в среде custom идут через RAM силами модуля (--sys-via-host),
@@ -95,21 +96,27 @@ def crossover(eager: dict[int, float], rndv: dict[int, float]):
 	return {"grid": hi, "lo": lo, "hi": hi, "est": int(round(est))}
 
 
-def ucx_threshold(auto: dict[int, float], eager: dict[int, float], rndv: dict[int, float]):
-	"""Порог, который выбрал UCX: (последний размер, где auto идёт как eager; первый размер, начиная с которого
-	auto идёт как rndv до конца сетки). Ищется с конца сетки: на малых размерах eager и rndv могут отличаться
-	на уровне шума, и случайная точка, где auto чуть ближе к rndv, не должна приниматься за порог.
-	Размеры, где eager и rndv отличаются меньше чем на 5%, не решают ничего и пропускаются."""
-	sizes = sorted(set(auto) & set(eager) & set(rndv))
-	nxt = None
-	for s in reversed(sizes):
-		distinct = abs(math.log(rndv[s] / eager[s])) > 0.05
-		near_eager = abs(math.log(auto[s] / eager[s])) <= abs(math.log(auto[s] / rndv[s]))
-		if distinct and near_eager:
-			return s, nxt
-		if distinct:
-			nxt = s
-	return None, nxt
+RNDV_RANGE_RE = re.compile(r"^\s*#?\s*(\d+)\s*\.\.\s*(?:\d+|inf)\b.*\b(?:rndv|rendezvous)\b", re.IGNORECASE)
+
+
+def ucx_threshold_from_logs(jobs: list[Path]) -> int | None:
+	"""Фактический порог переключения на rendezvous из логов UCX (ucx/*proto_* при UCX_PROTO_INFO=y)."""
+	thresholds = []
+	for job in jobs:
+		ucx_dir = job / "ucx"
+		if not ucx_dir.is_dir():
+			continue
+		for p in sorted(ucx_dir.glob("*proto*")):
+			if not p.is_file():
+				continue
+			for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+				m = RNDV_RANGE_RE.match(line)
+				if m:
+					val = int(m.group(1))
+					if val > 0:
+						thresholds.append(val)
+						break
+	return min(thresholds) if thresholds else None
 
 
 def fmt_bytes(b: int | None) -> str:
@@ -136,6 +143,7 @@ def main() -> int:
 		return 1
 	print(f"{', '.join(str(j) for j in args.job)}: файлов {files}, классов пар {len(curves)}\n")
 
+	u_log = ucx_threshold_from_logs(args.job)
 	rows, refine = [], set()
 	for key in sorted(curves):
 		c = curves[key]
@@ -147,14 +155,13 @@ def main() -> int:
 		diff = max(abs(math.log(r[s] / e[s])) for s in common)
 		forced_ok = diff > 0.05
 		x = crossover(e, r)
-		u_lo, u_hi = ucx_threshold(a, e, r)
 		gain = None
-		if x and x["est"] and u_hi:
-			lo, hi = sorted((x["est"], u_hi))
+		if x and x["est"] and u_log:
+			lo, hi = sorted((x["est"], u_log))
 			between = [s for s in a if lo <= s < hi]
 			if between:
 				gain = max(a[s] / min(e[s], r[s]) for s in between if s in e and s in r)
-		rows.append((key, forced_ok, x, (u_lo, u_hi), gain))
+		rows.append((key, forced_ok, x, u_log, gain))
 		# уточнять нужно только лучший порог: между соседними точками сетки или ниже её начала
 		if x and x["lo"] and x["hi"] and x["hi"] / x["lo"] > args.tol:
 			lo, hi = x["lo"], x["hi"]
@@ -166,9 +173,9 @@ def main() -> int:
 				refine.add(b)
 				b *= 2
 
-	print("| Класс пар | GPU отпр. | Режимы различаются | Лучший порог по измерению | Порог UCX (между) | Выигрыш между порогами |")
+	print("| Класс пар | GPU отпр. | Режимы различаются | Лучший порог по измерению | Порог UCX (из лога) | Выигрыш между порогами |")
 	print("|---|---|---|---|---|---|")
-	for (cls, gpu), ok, x, (u_lo, u_hi), gain in rows:
+	for (cls, gpu), ok, x, u_thr, gain in rows:
 		if x is None:
 			best = "—"
 		elif x["grid"] is None:
@@ -177,7 +184,7 @@ def main() -> int:
 			best = f"rndv не медленнее уже с {fmt_bytes(x['hi'])}"
 		else:
 			best = f"≈ {fmt_bytes(x['est'])} ({x['est']} Б; между {fmt_bytes(x['lo'])} и {fmt_bytes(x['hi'])})"
-		ucx = f"{fmt_bytes(u_lo)} … {fmt_bytes(u_hi)}" if u_hi else f"не переключился до {fmt_bytes(u_lo)}"
+		ucx = fmt_bytes(u_thr) if u_thr else "нет лога ucx/*proto*"
 		g = f"до {gain:.2g} раз".replace(".", ",") if gain and gain > 1.05 else "—"
 		print(f"| {cls} | GPU{gpu} | {'да' if ok else 'НЕТ — порог не подействовал'} | {best} | {ucx} | {g} |")
 
