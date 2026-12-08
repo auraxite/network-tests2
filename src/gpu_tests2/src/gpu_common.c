@@ -89,6 +89,7 @@ void help(int rank) {
 		"  --seed N        seed for --order random (default 1)\n"
 		"  --cpu-log       CPU of sender/receiver per iteration (raw/*.scpu, *.rcpu)\n"
 		"  --prespin-sec S busy-spin S seconds on every rank before the first pair (round)\n"
+		"  --gpu-prespin-sec S  GPU D2D memory/DMA warmup for S seconds before the first pair (round)\n"
 		"  --pin-main K    pin the main thread to the K-th CPU (from 0) of its mask after init\n"
 		"  --p2p P         one_to_one: blocking (MPI_Send/MPI_Recv, default) |\n"
 		"                  nonblocking (MPI_Isend/MPI_Irecv + MPI_Wait)\n"
@@ -242,6 +243,8 @@ Args parse_args(int argc, char **argv, int rank) {
 			a.cpu_log = 1;
 		else if (!strcmp(s, "--prespin-sec"))
 			a.prespin_sec = atof(next_arg(argc, argv, &i, s, rank));
+		else if (!strcmp(s, "--gpu-prespin-sec"))
+			a.gpu_prespin_sec = atof(next_arg(argc, argv, &i, s, rank));
 		else if (!strcmp(s, "--pin-main"))
 			a.pin_main = atoi(next_arg(argc, argv, &i, s, rank));
 		else if (!strcmp(s, "--probe"))
@@ -277,6 +280,8 @@ Args parse_args(int argc, char **argv, int rank) {
 			bad_arg(rank, "unknown arg: %s", s);
 	}
 	if (a.warmup < 0) bad_arg(rank, "--warmup must be >= 0");
+	if (a.prespin_sec < 0 || a.gpu_prespin_sec < 0)
+		bad_arg(rank, "--prespin-sec / --gpu-prespin-sec must be >= 0");
 	if (a.iters <= 0) bad_arg(rank, "--iters must be > 0");
 	if (a.nbytes == 0) bad_arg(rank, "--bytes must be > 0");
 	if (a.nbytes > (size_t)0x7fffffff) bad_arg(rank, "--bytes must fit in int (MPI count)");
@@ -798,4 +803,22 @@ void rtt_sync_wait(RttSync *rs, int iter) {
 	if (MPI_Wtime() - rs->delta > target)
 		++rs->misses;
 	while (MPI_Wtime() - rs->delta < target) {}
+}
+
+void gpu_prespin_run(double sec) {
+	if (sec <= 0.0) return;
+	const size_t bytes = 16u * 1024u * 1024u;
+	void *d_a = NULL, *d_b = NULL;
+	cuda_ok(cudaMalloc(&d_a, bytes), "gpu_prespin: cudaMalloc a");
+	cuda_ok(cudaMalloc(&d_b, bytes), "gpu_prespin: cudaMalloc b");
+	cuda_ok(cudaMemset(d_a, 0x5A, bytes), "gpu_prespin: cudaMemset");
+	const double t0 = MPI_Wtime();
+	while (MPI_Wtime() - t0 < sec) {
+		cuda_ok(cudaMemcpyAsync(d_b, d_a, bytes, cudaMemcpyDeviceToDevice, 0),
+		        "gpu_prespin: cudaMemcpyAsync");
+		cuda_ok(cudaDeviceSynchronize(), "gpu_prespin: cudaDeviceSynchronize");
+	}
+	cuda_ok(cudaFree(d_a), "gpu_prespin: cudaFree a");
+	cuda_ok(cudaFree(d_b), "gpu_prespin: cudaFree b");
+	mpi_ok(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(gpu_prespin)");
 }

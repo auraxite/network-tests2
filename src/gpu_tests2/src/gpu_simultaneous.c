@@ -213,6 +213,7 @@ static void run_simultaneous(int rank, int nproc, const Args *args, const int *o
 		while (MPI_Wtime() - t_spin < args->prespin_sec) {}
 		mpi_ok(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(prespin)");
 	}
+	gpu_prespin_run(args->gpu_prespin_sec);
 	/* Раунд на каждый корень. Каждая пара активна ровно в одном раунде. */
 	const int rounds = args->mode == MODE_ALL_TO_ALL ? 1 : nproc;
 	int *order = xmalloc((size_t)rounds * sizeof(int));

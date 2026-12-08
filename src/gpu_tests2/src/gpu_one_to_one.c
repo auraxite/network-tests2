@@ -268,6 +268,7 @@ void schedule_one_to_one(int rank, int nproc, const Args *args, MPI_Comm node_co
 		while (MPI_Wtime() - t_spin < args->prespin_sec) {}
 		mpi_ok(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(prespin)");
 	}
+	gpu_prespin_run(args->gpu_prespin_sec);
 
 	if (rank != 0) {
 		worker_loop(rank, args, &b, on_my_node, rank_labels, gpu_numa);

@@ -56,6 +56,7 @@ typedef struct {
 	unsigned    seed;                /* --seed */
 	int         cpu_log;             /* one_to_one: --cpu-log */
 	double      prespin_sec;         /* --prespin-sec */
+	double      gpu_prespin_sec;     /* --gpu-prespin-sec */
 	int         pin_main;            /* --pin-main K: K-й CPU маски, -1 — нет */
 	int         probe;               /* --probe */
 	int         gpus[MAX_GPUS_ARG];  /* --gpus 0,2: GPU для локальных рангов узла по порядку */
@@ -177,6 +178,9 @@ typedef struct {
 double rtt_window_sec(const Args *args);
 void   rtt_sync_init(RttSync *rs, MPI_Comm comm, double window_s);
 void   rtt_sync_wait(RttSync *rs, int iter);
+
+/* Прогрев GPU: циклические D2D-копирования (16 МБ) в течение sec секунд. */
+void   gpu_prespin_run(double sec);
 
 /* Выделение памяти с аварийным выходом при нехватке. */
 void *xmalloc(size_t n);
