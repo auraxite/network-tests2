@@ -204,9 +204,11 @@ Args parse_args(int argc, char **argv, int rank) {
 	a.save_raw_samples = 1;
 	a.seed             = 1;
 	a.pin_main         = -1;
+	a.sync_mode        = SYNC_RTT;   /* по умолчанию синхронизация по времени с калибровкой RTT */
 	{
 		const char *env_sync = getenv("GPU_SYNC");
-		if (env_sync && !strcmp(env_sync, "rtt")) a.sync_mode = SYNC_RTT;
+		if (env_sync && !strcmp(env_sync, "barrier")) a.sync_mode = SYNC_BARRIER;
+		else if (env_sync && !strcmp(env_sync, "rtt")) a.sync_mode = SYNC_RTT;
 		const char *env_win = getenv("GPU_RTT_WINDOW_US");
 		if (env_win && *env_win) a.rtt_window_us = atof(env_win);
 	}

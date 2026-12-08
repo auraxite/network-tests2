@@ -276,13 +276,28 @@ void schedule_one_to_one(int rank, int nproc, const Args *args, MPI_Comm node_co
 	}
 
 	/* Ранг 0 перебирает пары и сам участвует в парах со своим номером.
-	   Порядок пар: по источникам или случайный с --seed. Пара k — (order[k] / nproc, order[k] % nproc). */
-	const size_t n_pairs = (size_t)nproc * (size_t)(nproc - 1);
-	int   *order = xmalloc((n_pairs ? n_pairs : 1) * sizeof(int));
+	   GPU_PAIR_SCOPE=intra|inter позволяет тестировать отдельно внутриузловые или межузловые пары. */
+	const char *scope = getenv("GPU_PAIR_SCOPE");
+	const int only_intra = scope && !strcmp(scope, "intra");
+	const int only_inter = scope && !strcmp(scope, "inter");
+	const size_t max_pairs = (size_t)nproc * (size_t)(nproc - 1);
+	int   *order = xmalloc((max_pairs ? max_pairs : 1) * sizeof(int));
 	size_t k = 0;
 	for (int src = 0; src < nproc; ++src)
-		for (int dst = 0; dst < nproc; ++dst)
-			if (src != dst) order[k++] = src * nproc + dst;
+		for (int dst = 0; dst < nproc; ++dst) {
+			if (src == dst) continue;
+			if (only_intra || only_inter) {
+				const char *ps = strchr(rank_labels[src], '.');
+				const char *pd = strchr(rank_labels[dst], '.');
+				const size_t ls = ps ? (size_t)(ps - rank_labels[src]) : strlen(rank_labels[src]);
+				const size_t ld = pd ? (size_t)(pd - rank_labels[dst]) : strlen(rank_labels[dst]);
+				const int same = (ls == ld) && !strncmp(rank_labels[src], rank_labels[dst], ls);
+				if (only_intra && !same) continue;
+				if (only_inter && same) continue;
+			}
+			order[k++] = src * nproc + dst;
+		}
+	const size_t n_pairs = k;
 	if (args->random_order) {
 		Rng r;
 		rng_seed(&r, args->seed);
