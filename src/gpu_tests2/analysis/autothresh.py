@@ -1,227 +1,158 @@
 #!/usr/bin/env python3
-"""Автоматический поиск порога eager/rendezvous по измерению (эксперимент experiments/autothresh.conf).
+"""Онлайн-поиск наилучшего порога переключения eager/rendezvous (UCX_RNDV_THRESH) на лету.
 
-    python3 analysis/autothresh.py results/hyp_<задание> [results/hyp_<уточнение> ...] [--plot autothresh.png] [--refine experiments/autothresh_sizes.txt]
+Алгоритм:
+  1. Грубая логарифмическая сетка (степени двойки от --min-bytes до --max-bytes):
+     на каждом размере измеряются принудительные eager (UCX_RNDV_THRESH=inf) и rndv (UCX_RNDV_THRESH=0),
+     находится интервал [lo, hi], где rndv становится не медленнее eager.
+  2. Адаптивный бинарный поиск по [lo, hi]:
+     пока hi / lo > tol (и hi - lo > min_step), проверяется геометрическая середина mid = round(sqrt(lo * hi)).
+     Если rndv(mid) <= eager(mid), сдвигаем hi = mid, иначе lo = mid.
+  3. Контрольная проверка соседей (1 шаг влево и 1 шаг вправо от кандидата m* = hi):
+     проверяем размеры m_left = max(1, m* - step) и m_right = m* + step,
+     чтобы убедиться, что слева eager не хуже, а справа rndv не хуже (защита от случайного шума).
 
-Вход — результаты задания с блоками auto (порог выбирает UCX), eager (UCX_RNDV_THRESH=inf) и rndv
-(UCX_RNDV_THRESH=0). Для каждого класса пар — GPU отправителя × (между узлами | внутри узла, GPU одного
-процессора) — по каждому размеру берётся медиана медиан пар. Дальше:
-
-  1. Проверка, что принудительный порог подействовал: кривые eager и rndv должны различаться хотя бы на
-     части размеров. Если нет — UCX_RNDV_THRESH не влияет на выбор (результат не годится).
-  2. Лучший порог по измерению — наименьший размер m*, начиная с которого rndv не медленнее eager на всех
-     бо́льших размерах сетки. Точное место пересечения оценивается линейной интерполяцией log(rndv/eager)
-     по log(размер) между соседними точками.
-  3. Порог, который выбирает UCX в режиме auto, — считывается напрямую из логов протоколов UCX
-     (ucx/*proto_* при UCX_PROTO_INFO=y): нижняя граница первого диапазона rendezvous.
-  4. Выигрыш — на размерах между двумя порогами: во сколько раз auto медленнее лучшего из eager и rndv.
-
-Пары GPU разных процессоров одного узла в среде custom идут через RAM силами модуля (--sys-via-host),
-порог UCX на них не влияет — они не рассматриваются.
-Если пересечение попало между точками сетки с шагом больше --tol, пишется файл размеров для
-уточняющего прогона (SIZES_FILE=... в autothresh.conf).
+Пример запуска внутри выделенного Slurm-задания (2 узла × 4 GPU):
+    python3 analysis/autothresh.py --launcher "srun --nodes=2 --ntasks=8 --ntasks-per-node=4 --gpus-per-node=4" \\
+        --bin ./build/gpu_benchmark --env custom --warmup 100 --iters 200 --tol 1.05
 """
-
-from __future__ import annotations
 
 import argparse
 import math
+import os
 import re
+import shlex
+import statistics
+import subprocess
 import sys
-from collections import defaultdict
 from pathlib import Path
-from statistics import median
 
-NAME_RE = re.compile(r"_(auto|eager|rndv)_rep\d+_s\d+_(\w+?)_one_to_one_b(\d+)_w\d+_i\d+\.txt$")
-PAIR_RE = re.compile(r"^pair (\S+) -> (\S+) .*?med_us=([0-9.eE+-]+)")
-MODES = ("auto", "eager", "rndv")
+LINE_RE = re.compile(r"med=([0-9]+(?:\.[0-9]+)?)")
 
 
-def gpu_of(label: str) -> tuple[str, int]:
-	"""Метка ранга вида <узел>.<GPU> (как в .txt модуля): узел и номер GPU."""
-	node, _, gpu = label.rpartition(".")
-	return node, int(gpu)
+def measure_median_us(launcher: list[str], binary: str, env_name: str, nbytes: int,
+                      warmup: int, iters: int, thresh: str, extra_args: list[str]) -> float:
+	"""Запускает gpu_benchmark на размере nbytes с заданным UCX_RNDV_THRESH и возвращает медиану задержек."""
+	cmd = [
+		*launcher, binary,
+		"--env", env_name,
+		"--mode", "one_to_one",
+		"--bytes", str(nbytes),
+		"--warmup", str(warmup),
+		"--iters", str(iters),
+		"--stat", "med",
+		"--no-raw",
+		*extra_args,
+	]
+	env = os.environ.copy()
+	env["UCX_RNDV_THRESH"] = thresh
+	res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
+	vals = [float(m.group(1)) for m in LINE_RE.finditer(res.stdout)]
+	if not vals:
+		raise RuntimeError(f"не удалось прочитать med=... из вывода gpu_benchmark (bytes={nbytes}, thresh={thresh})")
+	return statistics.median(vals)
 
 
-def pair_class(src: str, dst: str, gpus_per_socket: int) -> str | None:
-	sn, sg = gpu_of(src)
-	dn, dg = gpu_of(dst)
-	if sn != dn:
-		return "между узлами"
-	if sg // gpus_per_socket == dg // gpus_per_socket:
-		return "внутри узла"
-	return None   # GPU разных процессоров — через RAM, порог UCX не действует
-
-
-def load(jobs: list[Path], gpus_per_socket: int):
-	"""curves[(класс, GPU отправителя)][режим][размер] = медиана медиан пар."""
-	raw = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
-	files = 0
-	for f in sorted(f for job in jobs for f in job.glob("*.txt")):
-		m = NAME_RE.search(f.name)
-		if not m:
-			continue
-		mode, size = m.group(1), int(m.group(3))
-		files += 1
-		for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
-			p = PAIR_RE.match(line)
-			if not p or p.group(1) == p.group(2):
-				continue
-			cls = pair_class(p.group(1), p.group(2), gpus_per_socket)
-			if cls is None:
-				continue
-			key = (cls, gpu_of(p.group(1))[1])
-			raw[key][mode][size].append(float(p.group(3)))
-	curves = {k: {md: {sz: median(v) for sz, v in by.items()} for md, by in modes.items()} for k, modes in raw.items()}
-	return curves, files
-
-
-def crossover(eager: dict[int, float], rndv: dict[int, float]):
-	"""Наименьший размер сетки, начиная с которого rndv <= eager до конца сетки; и оценка точки пересечения."""
-	sizes = sorted(set(eager) & set(rndv))
-	if not sizes:
-		return None
-	d = [math.log(rndv[s] / eager[s]) for s in sizes]
-	k = len(sizes)
-	while k > 0 and d[k - 1] <= 0:
-		k -= 1
-	if k == len(sizes):
-		return {"grid": None, "lo": sizes[-1], "hi": None, "est": None}       # rndv хуже везде
-	if k == 0:
-		return {"grid": sizes[0], "lo": None, "hi": sizes[0], "est": sizes[0]}  # rndv лучше везде
-	lo, hi = sizes[k - 1], sizes[k]
-	a, b = d[k - 1], d[k]   # a > 0 >= b
-	t = a / (a - b) if a != b else 0.5
-	est = math.exp(math.log(lo) + t * (math.log(hi) - math.log(lo)))
-	return {"grid": hi, "lo": lo, "hi": hi, "est": int(round(est))}
-
-
-RNDV_RANGE_RE = re.compile(r"^\s*#?\s*(\d+)\s*\.\.\s*(?:\d+|inf)\b.*\b(?:rndv|rendezvous)\b", re.IGNORECASE)
-
-
-def ucx_threshold_from_logs(jobs: list[Path]) -> int | None:
-	"""Фактический порог переключения на rendezvous из логов UCX (ucx/*proto_* при UCX_PROTO_INFO=y)."""
-	thresholds = []
-	for job in jobs:
-		ucx_dir = job / "ucx"
-		if not ucx_dir.is_dir():
-			continue
-		for p in sorted(ucx_dir.glob("*proto*")):
-			if not p.is_file():
-				continue
-			for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
-				m = RNDV_RANGE_RE.match(line)
-				if m:
-					val = int(m.group(1))
-					if val > 0:
-						thresholds.append(val)
-						break
-	return min(thresholds) if thresholds else None
-
-
-def fmt_bytes(b: int | None) -> str:
-	if b is None:
-		return "—"
-	for unit, k in (("МБ", 1 << 20), ("КБ", 1 << 10)):
-		if b >= k:
-			return f"{b / k:.3g} {unit}".replace(".", ",")
-	return f"{b} Б"
+def probe(cache: dict[int, tuple[float, float]], nbytes: int, args) -> tuple[float, float]:
+	"""Возвращает (eager_us, rndv_us) для размера nbytes с кешированием повторных обращений."""
+	if nbytes not in cache:
+		e = measure_median_us(args.launcher_cmd, args.bin, args.env, nbytes,
+		                      args.warmup, args.iters, "inf", args.extra)
+		r = measure_median_us(args.launcher_cmd, args.bin, args.env, nbytes,
+		                      args.warmup, args.iters, "0", args.extra)
+		cache[nbytes] = (e, r)
+		winner = "rndv" if r <= e else "eager"
+		print(f"  bytes={nbytes:>9d}  eager={e:8.2f} мкс  rndv={r:8.2f} мкс  -> {winner}", flush=True)
+	return cache[nbytes]
 
 
 def main() -> int:
 	ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-	ap.add_argument("job", type=Path, nargs="+", help="каталоги результатов заданий autothresh (сетки объединяются)")
-	ap.add_argument("--gpus-per-socket", type=int, default=2, help="GPU на процессор (G5500 V7: 2)")
-	ap.add_argument("--tol", type=float, default=1.1, help="уточнять, если соседние точки сетки дальше, чем в tol раз")
-	ap.add_argument("--refine", type=Path, help="записать сюда размеры для уточняющего прогона")
-	ap.add_argument("--plot", type=Path, help="записать график кривых по классам (нужен matplotlib)")
+	ap.add_argument("--launcher", default="srun", help="команда запуска MPI (например, 'srun --ntasks=8 ...')")
+	ap.add_argument("--bin", default="./build/gpu_benchmark", help="путь к бинарнику gpu_benchmark")
+	ap.add_argument("--env", default="custom", choices=("custom", "host", "default"))
+	ap.add_argument("--min-bytes", type=int, default=16, help="нижняя граница поиска, байт")
+	ap.add_argument("--max-bytes", type=int, default=1 << 20, help="верхняя граница поиска, байт")
+	ap.add_argument("--warmup", type=int, default=100)
+	ap.add_argument("--iters", type=int, default=200)
+	ap.add_argument("--tol", type=float, default=1.05, help="остановка бинарного поиска при hi / lo <= tol")
+	ap.add_argument("--check-step", type=int, default=1, help="шаг проверки влево/вправо в конце (байт, по умолч. 1)")
+	ap.add_argument("--extra", nargs="*", default=["--order", "random", "--prespin-sec", "0.5"],
+	                help="дополнительные флаги для gpu_benchmark")
 	args = ap.parse_args()
+	args.launcher_cmd = shlex.split(args.launcher)
 
-	curves, files = load(args.job, args.gpus_per_socket)
-	if not curves:
-		print(f"нет результатов autothresh в {[str(j) for j in args.job]} (файлы *_auto|eager|rndv_rep*_..._b*_w*_i*.txt)", file=sys.stderr)
-		return 1
-	print(f"{', '.join(str(j) for j in args.job)}: файлов {files}, классов пар {len(curves)}\n")
+	cache: dict[int, tuple[float, float]] = {}
 
-	u_log = ucx_threshold_from_logs(args.job)
-	rows, refine = [], set()
-	for key in sorted(curves):
-		c = curves[key]
-		if not all(m in c for m in MODES):
-			print(f"{key}: нет всех трёх режимов, пропуск")
-			continue
-		e, r, a = c["eager"], c["rndv"], c["auto"]
-		common = sorted(set(e) & set(r))
-		diff = max(abs(math.log(r[s] / e[s])) for s in common)
-		forced_ok = diff > 0.05
-		x = crossover(e, r)
-		gain = None
-		if x and x["est"] and u_log:
-			lo, hi = sorted((x["est"], u_log))
-			between = [s for s in a if lo <= s < hi]
-			if between:
-				gain = max(a[s] / min(e[s], r[s]) for s in between if s in e and s in r)
-		rows.append((key, forced_ok, x, u_log, gain))
-		# уточнять нужно только лучший порог: между соседними точками сетки или ниже её начала
-		if x and x["lo"] and x["hi"] and x["hi"] / x["lo"] > args.tol:
-			lo, hi = x["lo"], x["hi"]
-			for i in range(1, 8):
-				refine.add(int(round(lo * (hi / lo) ** (i / 8))))
-		elif x and x["lo"] is None:          # rndv не медленнее уже с первой точки — пересечение ниже сетки
-			b = 1
-			while b < x["hi"]:
-				refine.add(b)
-				b *= 2
+	# 1. Грубая логарифмическая сетка (степени двойки, шаг ×4 для скорости)
+	print("Этап 1: грубая сетка")
+	grid = []
+	b = args.min_bytes
+	while b < args.max_bytes:
+		grid.append(b)
+		b *= 4
+	grid.append(args.max_bytes)
 
-	print("| Класс пар | GPU отпр. | Режимы различаются | Лучший порог по измерению | Порог UCX (из лога) | Выигрыш между порогами |")
-	print("|---|---|---|---|---|---|")
-	for (cls, gpu), ok, x, u_thr, gain in rows:
-		if x is None:
-			best = "—"
-		elif x["grid"] is None:
-			best = f"rndv медленнее на всей сетке (до {fmt_bytes(x['lo'])})"
-		elif x["lo"] is None:
-			best = f"rndv не медленнее уже с {fmt_bytes(x['hi'])}"
+	for s in grid:
+		probe(cache, s, args)
+
+	# Ищем с конца наименьший размер, начиная с которого rndv <= eager до конца сетки
+	k = len(grid)
+	while k > 0:
+		e, r = cache[grid[k - 1]]
+		if r <= e:
+			k -= 1
 		else:
-			best = f"≈ {fmt_bytes(x['est'])} ({x['est']} Б; между {fmt_bytes(x['lo'])} и {fmt_bytes(x['hi'])})"
-		ucx = fmt_bytes(u_thr) if u_thr else "нет лога ucx/*proto*"
-		g = f"до {gain:.2g} раз".replace(".", ",") if gain and gain > 1.05 else "—"
-		print(f"| {cls} | GPU{gpu} | {'да' if ok else 'НЕТ — порог не подействовал'} | {best} | {ucx} | {g} |")
+			break
 
-	if any(not ok for _, ok, *_ in rows):
-		print("\nВНИМАНИЕ: у части классов eager и rndv совпадают — UCX_RNDV_THRESH, похоже, не меняет выбор протокола"
-		      " (см. таблицы в ucx/*proto_* этого задания).")
-	print("\nРекомендуемое значение для класса — UCX_RNDV_THRESH=<лучший порог>; порог задаётся на процесс,"
-	      " у нас один процесс на GPU, поэтому значение можно задавать по GPU.")
+	if k == len(grid):
+		print(f"\nИтог: rndv медленнее eager на всём диапазоне до {args.max_bytes} Б (рекомендуется UCX_RNDV_THRESH=inf).")
+		return 0
+	if k == 0:
+		lo, hi = 1, grid[0]
+	else:
+		lo, hi = grid[k - 1], grid[k]
 
-	if refine and args.refine:
-		args.refine.write_text("\n".join(str(s) for s in sorted(refine)) + "\n", encoding="utf-8")
-		print(f"\nуточняющая сетка: {len(refine)} размеров → {args.refine}"
-		      f"\n  запуск: SIZES_FILE={args.refine} bash submit.sh ... task.sbatch autothresh")
-	elif refine:
-		print(f"\nпересечение попало между редкими точками сетки — для уточнения: --refine experiments/autothresh_sizes.txt")
+	# 2. Адаптивный бинарный поиск по [lo, hi]
+	print(f"\nЭтап 2: бинарный поиск на [{lo}, {hi}] (tol={args.tol})")
+	while hi - lo > max(1, args.check_step) and (hi / max(1, lo)) > args.tol:
+		mid = int(round(math.sqrt(lo * hi)))
+		if mid <= lo or mid >= hi:
+			mid = (lo + hi) // 2
+		e, r = probe(cache, mid, args)
+		if r <= e:
+			hi = mid
+		else:
+			lo = mid
 
-	if args.plot:
-		import matplotlib
-		matplotlib.use("Agg")
-		import matplotlib.pyplot as plt
-		keys = sorted(curves)
-		fig, axs = plt.subplots(1, len(keys), figsize=(4.2 * len(keys), 3.8), squeeze=False)
-		for ax, key in zip(axs[0], keys):
-			for mode, style in (("eager", "o-"), ("rndv", "s-"), ("auto", "--")):
-				pts = sorted(curves[key].get(mode, {}).items())
-				if pts:
-					ax.plot([p[0] for p in pts], [p[1] for p in pts], style, ms=3, label=mode)
-			ax.set_xscale("log", base=2)
-			ax.set_yscale("log")
-			ax.set_title(f"{key[0]}, GPU{key[1]}", fontsize=11)
-			ax.set_xlabel("байт")
-			ax.grid(alpha=0.4)
-		axs[0][0].set_ylabel("медиана задержки, мкс")
-		axs[0][0].legend()
-		fig.tight_layout()
-		fig.savefig(args.plot, dpi=150)
-		print(f"график: {args.plot}")
+	cand = hi
+	step = max(1, args.check_step)
+
+	# 3. Контрольная проверка на 1 шаг влево и 1 шаг вправо
+	print(f"\nЭтап 3: контрольная проверка соседей вокруг кандидата {cand} Б (шаг ±{step} Б)")
+	left = max(1, cand - step)
+	right = cand + step
+	el, rl = probe(cache, left, args)
+	ec, rc = probe(cache, cand, args)
+	er, rr = probe(cache, right, args)
+
+	ok_left = (el <= rl) or (left == cand)
+	ok_cand = (rc <= ec)
+	ok_right = (rr <= er)
+
+	if ok_cand and ok_right and ok_left:
+		status = "подтверждён (слева eager <= rndv, в точке и справа rndv <= eager)"
+	elif not ok_cand and ok_right:
+		cand = right
+		status = f"скорректирован вправо -> {cand} Б (в исходной точке был шум)"
+	elif ok_left is False and ok_cand:
+		cand = left
+		status = f"скорректирован влево -> {cand} Б (rndv быстрее уже слева)"
+	else:
+		status = "пограничная зона шума (различия между eager и rndv малы)"
+
+	print(f"\nИтог: рекомендуемый порог UCX_RNDV_THRESH={cand}  [{status}]")
+	print(f"Всего замерено размеров: {len(cache)} (по 2 запуска на размер)")
 	return 0
 
 
