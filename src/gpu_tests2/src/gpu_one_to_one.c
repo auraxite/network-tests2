@@ -214,6 +214,11 @@ static void measure_pair(int rank, const Task *t, const Args *args, int via_host
 				}
 			}
 		}
+		/* При warmup=0 нулевая итерация включает ленивую инициализацию CUDA IPC (~6-7 мс),
+		   которая превышает шаг RTT-окна и сбивает слоты следующих ~15 итераций.
+		   Сбрасываем базу расписания перед i=1, сохраняя откалиброванный delta. */
+		if (args->sync_mode == SYNC_RTT && args->warmup == 0 && i == 0 && args->iters > 1)
+			rtt_sync_rebase(&rs, pair_comm, 1);
 	}
 
 	if (args->sync_mode == SYNC_RTT && rs.misses > 0)

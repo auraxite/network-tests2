@@ -177,6 +177,7 @@ typedef struct {
 
 double rtt_window_sec(const Args *args);
 void   rtt_sync_init(RttSync *rs, MPI_Comm comm, double window_s);
+void   rtt_sync_rebase(RttSync *rs, MPI_Comm comm, int next_iter);
 void   rtt_sync_wait(RttSync *rs, int iter);
 
 /* Прогрев GPU: циклические D2D-копирования (16 МБ) в течение sec секунд. */

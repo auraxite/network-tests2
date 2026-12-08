@@ -798,6 +798,16 @@ void rtt_sync_init(RttSync *rs, MPI_Comm comm, double window_s) {
 	rs->t0 = t0;
 }
 
+void rtt_sync_rebase(RttSync *rs, MPI_Comm comm, int next_iter) {
+	int cr = 0;
+	mpi_ok(MPI_Comm_rank(comm, &cr), "rtt: MPI_Comm_rank(rebase)");
+	mpi_ok(MPI_Barrier(comm), "rtt: MPI_Barrier(rebase)");
+	double t_next = 0.0;
+	if (cr == 0) t_next = MPI_Wtime() + 0.005;
+	mpi_ok(MPI_Bcast(&t_next, 1, MPI_DOUBLE, 0, comm), "rtt: MPI_Bcast(rebase)");
+	rs->t0 = t_next - (double)next_iter * rs->window;
+}
+
 void rtt_sync_wait(RttSync *rs, int iter) {
 	const double target = rs->t0 + (double)iter * rs->window;
 	if (MPI_Wtime() - rs->delta > target)
