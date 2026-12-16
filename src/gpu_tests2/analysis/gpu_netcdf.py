@@ -113,15 +113,18 @@ class RunData:
                 for j, v in enumerate(vals[: len(_STAT_KEYS)]):
                     self.stat[src_r, dst_r, j] = v
 
-        # raw samples: dict (src_r, dst_r) → list[float]
+        # raw samples & timestamps: dict (src_r, dst_r) → list[float]
         self.raw: dict[tuple[int, int], list[float]] = {}
+        self.raw_times: dict[tuple[int, int], list[float]] = {}
         for src_r, dst_r, _ in self._pairs:
             if 0 <= src_r < self.n_ranks and 0 <= dst_r < self.n_ranks:
                 sl = self.rank_labels[src_r]
                 dl = self.rank_labels[dst_r]
-                samples = io.load_raw(txt_path, sl, dl)
+                times, samples = io.load_raw_times(txt_path, sl, dl)
                 if samples:
                     self.raw[(src_r, dst_r)] = samples
+                if times:
+                    self.raw_times[(src_r, dst_r)] = times
 
     def max_iter(self) -> int:
         return max((len(s) for s in self.raw.values()), default=0)
@@ -160,6 +163,18 @@ def _write_raw_var(
     )
     v.units = "us"
     v.long_name = "raw latency per iteration"
+    return v
+
+
+def _write_time_var(
+    ds: nc4.Dataset,
+    dims: tuple[str, ...],
+) -> nc4.Variable:
+    v = ds.createVariable(
+        "timestamp_s", "f8", dims, fill_value=np.nan, zlib=True, complevel=4
+    )
+    v.units = "s"
+    v.long_name = "iteration start timestamp (Unix epoch)"
     return v
 
 
@@ -214,12 +229,18 @@ def write_single_nc(txt_path: Path, nc_path: Path) -> None:
 
         _set_global_attrs(ds, run.meta, str(txt_path.resolve()))
 
-    # raw latency → separate file so ncview var list stays clean
+    # raw latency & timestamps → separate file so ncview var list stays clean
     if n_iter > 0:
         raw_path = nc_path.with_name(nc_path.stem + "_raw" + nc_path.suffix)
         raw_arr = np.full((n, n, n_iter), np.nan)
         for (sr, dr), samples in run.raw.items():
             raw_arr[sr, dr, : len(samples)] = samples
+        has_times = bool(run.raw_times)
+        time_arr = np.full((n, n, n_iter), np.nan) if has_times else None
+        if has_times and time_arr is not None:
+            for (sr, dr), ts in run.raw_times.items():
+                m = min(len(ts), n_iter)
+                time_arr[sr, dr, :m] = ts[:m]
         with nc4.Dataset(str(raw_path), "w", format="NETCDF4") as ds:
             ds.createDimension("iter", n_iter)
             ds.createDimension("src_rank", n)
@@ -228,6 +249,9 @@ def write_single_nc(txt_path: Path, nc_path: Path) -> None:
             # dim order: (iter, src_rank, dst_rank) → ncview defaults to src×dst heatmap
             v_raw = _write_raw_var(ds, ("iter", "src_rank", "dst_rank"))
             v_raw[:, :, :] = raw_arr.transpose(2, 0, 1)
+            if has_times and time_arr is not None:
+                v_ts = _write_time_var(ds, ("iter", "src_rank", "dst_rank"))
+                v_ts[:, :, :] = time_arr.transpose(2, 0, 1)
             _set_global_attrs(ds, run.meta, str(txt_path.resolve()))
         print(raw_path)
 
@@ -299,15 +323,22 @@ def write_merged_nc(txt_paths: list[Path], nc_path: Path) -> None:
         ds.bytes_count = n_bytes
         ds.source_files = " ".join(r.txt_path.name for r in runs)
 
-    # raw latency → separate file so ncview var list stays clean
+    # raw latency & timestamps → separate file so ncview var list stays clean
     if n_iter > 0:
         raw_path = nc_path.with_name(nc_path.stem + "_raw" + nc_path.suffix)
         raw_arr = np.full((n_bytes, n, n, n_iter), np.nan)
+        has_times = any(bool(run.raw_times) for run in runs)
+        time_arr = np.full((n_bytes, n, n, n_iter), np.nan) if has_times else None
         for bi, run in enumerate(runs):
             nr = min(run.n_ranks, n)
             for (sr, dr), samples in run.raw.items():
                 if sr < nr and dr < nr:
                     raw_arr[bi, sr, dr, : len(samples)] = samples
+            if has_times and time_arr is not None:
+                for (sr, dr), ts in run.raw_times.items():
+                    if sr < nr and dr < nr:
+                        m = min(len(ts), n_iter)
+                        time_arr[bi, sr, dr, :m] = ts[:m]
         with nc4.Dataset(str(raw_path), "w", format="NETCDF4") as ds:
             ds.createDimension("bytes", n_bytes)
             ds.createDimension("iter", n_iter)
@@ -321,6 +352,9 @@ def write_merged_nc(txt_paths: list[Path], nc_path: Path) -> None:
             # dim order: (bytes, iter, src_rank, dst_rank) → ncview defaults to src×dst heatmap
             v_raw = _write_raw_var(ds, ("bytes", "iter", "src_rank", "dst_rank"))
             v_raw[:, :, :, :] = raw_arr.transpose(0, 3, 1, 2)
+            if has_times and time_arr is not None:
+                v_ts = _write_time_var(ds, ("bytes", "iter", "src_rank", "dst_rank"))
+                v_ts[:, :, :, :] = time_arr.transpose(0, 3, 1, 2)
             _set_merged_global_attrs(ds, runs, str(nc_path.parent.resolve()))
         print(raw_path)
 

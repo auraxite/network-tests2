@@ -86,7 +86,10 @@ void help(int rank) {
 		"                  other pairs as the env says. On by default for --env custom; --no-sys-via-host turns it off\n"
 		"  --mode M        one_to_one | all_to_all | one_to_all | all_to_one (default one_to_one)\n"
 		"  --order O       seq | random (default seq): one_to_one — order of pairs, other modes — order of rounds\n"
-		"  --seed N        seed for --order random (default 1)\n"
+		"  --send-order O  random | seq (default random): simultaneous modes — order of MPI_Isend calls per iter\n"
+		"                  (send positions 0..N-1 are saved to raw/*.spos)\n"
+		"  --wait W        some | any (default some): simultaneous modes — MPI_Waitsome or MPI_Waitany\n"
+		"  --seed N        seed for --order random and --send-order random (default: random per run)\n"
 		"  --cpu-log       CPU of sender/receiver per iteration (raw/*.scpu, *.rcpu)\n"
 		"  --prespin-sec S busy-spin S seconds on every rank before the first pair (round)\n"
 		"  --gpu-prespin-sec S  GPU D2D memory/DMA warmup for S seconds before the first pair (round)\n"
@@ -194,6 +197,7 @@ static const char *next_arg(int argc, char **argv, int *i, const char *name, int
 
 Args parse_args(int argc, char **argv, int rank) {
 	int  sys_flag = -1;   /* --sys-via-host: 1, --no-sys-via-host: 0, не задано: -1 */
+	int  seed_set = 0;
 	Args a;
 	memset(&a, 0, sizeof(a));
 	a.nbytes           = 4u * 1000u * 1000u;
@@ -203,9 +207,11 @@ Args parse_args(int argc, char **argv, int rank) {
 	a.stat_out         = STAT_ALL;
 	a.mode             = MODE_ONE_TO_ONE;
 	a.save_raw_samples = 1;
-	a.seed             = 1;
+	a.seed             = 0;
 	a.pin_main         = -1;
 	a.sync_mode        = SYNC_RTT;   /* по умолчанию синхронизация по времени с калибровкой RTT */
+	a.random_send_order = 1;         /* по умолчанию случайный порядок MPI_Isend на итерацию */
+	a.wait_some        = 1;          /* по умолчанию MPI_Waitsome */
 	{
 		const char *env_sync = getenv("GPU_SYNC");
 		if (env_sync && !strcmp(env_sync, "barrier")) a.sync_mode = SYNC_BARRIER;
@@ -237,9 +243,20 @@ Args parse_args(int argc, char **argv, int rank) {
 			if (!strcmp(o, "random")) a.random_order = 1;
 			else if (!strcmp(o, "seq")) a.random_order = 0;
 			else bad_arg(rank, "unknown --order: %s (use seq|random)", o);
-		} else if (!strcmp(s, "--seed"))
+		} else if (!strcmp(s, "--send-order")) {
+			const char *o = next_arg(argc, argv, &i, s, rank);
+			if (!strcmp(o, "random")) a.random_send_order = 1;
+			else if (!strcmp(o, "seq")) a.random_send_order = 0;
+			else bad_arg(rank, "unknown --send-order: %s (use random|seq)", o);
+		} else if (!strcmp(s, "--wait")) {
+			const char *w = next_arg(argc, argv, &i, s, rank);
+			if (!strcmp(w, "some")) a.wait_some = 1;
+			else if (!strcmp(w, "any")) a.wait_some = 0;
+			else bad_arg(rank, "unknown --wait: %s (use some|any)", w);
+		} else if (!strcmp(s, "--seed")) {
 			a.seed = (unsigned)strtoul(next_arg(argc, argv, &i, s, rank), NULL, 10);
-		else if (!strcmp(s, "--cpu-log"))
+			seed_set = 1;
+		} else if (!strcmp(s, "--cpu-log"))
 			a.cpu_log = 1;
 		else if (!strcmp(s, "--prespin-sec"))
 			a.prespin_sec = atof(next_arg(argc, argv, &i, s, rank));
@@ -293,6 +310,15 @@ Args parse_args(int argc, char **argv, int rank) {
 		a.sys_via_host_def = a.sys_via_host;
 	} else {
 		a.sys_via_host = sys_flag == 1;
+	}
+	if (!seed_set) {
+		if (rank == 0) {
+			struct timespec ts;
+			clock_gettime(CLOCK_REALTIME, &ts);
+			a.seed = (unsigned)ts.tv_sec ^ (unsigned)ts.tv_nsec ^ ((unsigned)getpid() * 2654435761u);
+			if (a.seed == 0) a.seed = 1;
+		}
+		mpi_ok(MPI_Bcast(&a.seed, 1, MPI_UNSIGNED, 0, MPI_COMM_WORLD), "MPI_Bcast(seed)");
 	}
 	return a;
 }

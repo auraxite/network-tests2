@@ -67,6 +67,8 @@ typedef struct {
 	int         verify;              /* --verify */
 	SyncMode    sync_mode;           /* --sync barrier|rtt */
 	double      rtt_window_us;       /* --rtt-window-us: шаг слота (0 — авто) */
+	int         random_send_order;   /* --send-order random|seq (по умолчанию random) */
+	int         wait_some;           /* --wait some|any (по умолчанию some) */
 } Args;
 
 /* Задание пары для one_to_one: рассылается рангом 0 как MPI_BYTE. */
