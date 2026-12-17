@@ -93,6 +93,7 @@ bash analysis/results.sh               # теплокарты и NetCDF по res
 - `autothresh_method.conf` — замеры `auto` / `eager` / `rndv` для поиска оптимального порога UCX.
 - `p2pcheck.conf` — сравнение `MPI_Send` и `MPI_Isend + MPI_Wait`.
 - `verify.conf` — проверка корректности передаваемых данных (`--verify`).
+- `error_budget.conf` — контрольные эксперименты оценки погрешностей измерения (таймер `MPI_Wtime`, стоимость `cudaDeviceSynchronize` и проверка `--no-cuda-sync --verify`, дрейф часов, джиттер слотов RTT `--rtt-jitter-log`, `--wait some` vs `--wait any`, искусственный сдвиг старта `--rtt-skew-us`, влияние диагностики); обработка — `analysis/error_budget.py`.
 
 ### Анализ маршрутов (`paths/`)
 - `collect_env.sh` — сбор снимка топологии узла (`nvidia-smi topo`, `ibv_devinfo`, дерево PCIe, `ucx_info`).

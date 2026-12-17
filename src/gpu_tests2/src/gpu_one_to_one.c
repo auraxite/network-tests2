@@ -78,7 +78,7 @@ static void p2p_recv(void *buf, int count, int src, int nonblocking, const char 
 
 /* Одна передача src -> dst. Вызывается и отправителем, и получателем. */
 static void transfer_once(const Task *t, MPI_Comm pair_comm, int is_sender, int via_host, int same,
-                          size_t nbytes, Buffers *b, int nonblocking, int verify) {
+                          size_t nbytes, Buffers *b, int nonblocking, int verify, int no_cuda_sync) {
 	const int count = (int)nbytes;
 	int *got = verify ? &b->got_count : NULL;
 	b->got_count = count;   /* путь через общую память длину не проверяет: копируется ровно count */
@@ -117,8 +117,9 @@ static void transfer_once(const Task *t, MPI_Comm pair_comm, int is_sender, int 
 	} else {
 		p2p_recv(b->d_recv, count, t->src_rank, nonblocking, "recv(device)", got);
 		/* UCX может сообщить о завершении MPI раньше, чем копия на устройстве действительно
-		   закончится (cuda_ipc, cuda_copy): ждём её внутри замера. */
-		cuda_ok(cudaDeviceSynchronize(), "cudaDeviceSynchronize(recv device)");
+		   закончится (cuda_ipc, cuda_copy): ждём её внутри замера, если не задан --no-cuda-sync. */
+		if (!no_cuda_sync)
+			cuda_ok(cudaDeviceSynchronize(), "cudaDeviceSynchronize(recv device)");
 	}
 }
 
@@ -164,13 +165,19 @@ static void measure_pair(int rank, const Task *t, const Args *args, int via_host
 
 	for (int i = 0; i < args->warmup; ++i)
 		transfer_once(t, pair_comm, is_sender, via_host, same, args->nbytes, b,
-		              args->p2p_nonblocking, 0);
+		              args->p2p_nonblocking, 0, args->no_cuda_sync);
 
 	const size_t n_it = (size_t)args->iters;
-	long    v_checked = 0, v_bad = 0;
+	long    v_checked = 0, v_bad = 0, v_early = 0;
+	cudaStream_t v_stream = NULL;
+	if (args->verify && args->no_cuda_sync && is_receiver)
+		cuda_ok(cudaStreamCreateWithFlags(&v_stream, cudaStreamNonBlocking), "verify stream");
 	double *samples_us = is_receiver ? xmalloc(n_it * sizeof(double)) : NULL;
 	double *times      = is_receiver ? xmalloc(n_it * sizeof(double)) : NULL;
 	double *cpus       = args->cpu_log ? xmalloc(n_it * sizeof(double)) : NULL;   /* обе стороны */
+	double *jitters    = (args->rtt_jitter_log && args->sync_mode == SYNC_RTT)
+	                         ? xmalloc(n_it * sizeof(double))
+	                         : NULL;
 	size_t  n_samples  = 0;
 
 	RttSync rs;
@@ -191,19 +198,27 @@ static void measure_pair(int rank, const Task *t, const Args *args, int via_host
 			}
 		}
 		/* Синхронизация пары перед каждой измеряемой передачей. */
-		if (args->sync_mode == SYNC_RTT)
-			rtt_sync_wait(&rs, i);
-		else
+		if (args->sync_mode == SYNC_RTT) {
+			const double off = is_sender ? args->rtt_skew_us * 1e-6 : 0.0;
+			const double j_us = rtt_sync_wait_offset(&rs, i, off);
+			if (jitters) jitters[i] = j_us;
+		} else {
 			mpi_ok(MPI_Barrier(pair_comm), "MPI_Barrier(pair)");
+		}
 		if (is_receiver) times[i] = epoch_now();
 		if (cpus) cpus[i] = current_cpu();
 		const double t0 = MPI_Wtime();
 		transfer_once(t, pair_comm, is_sender, via_host, same, args->nbytes, b,
-		              args->p2p_nonblocking, args->verify);
+		              args->p2p_nonblocking, args->verify, args->no_cuda_sync);
 		const double t1 = MPI_Wtime();
 		if (is_receiver) {
 			samples_us[n_samples++] = (t1 - t0) * 1e6;
 			if (args->verify) {
+				if (v_stream && !via_host &&
+				    !verify_edges_ok(b->d_recv, args->nbytes, tag, v_stream))
+					++v_early;
+				if (args->no_cuda_sync && !via_host)
+					cuda_ok(cudaDeviceSynchronize(), "verify: cudaDeviceSynchronize");
 				++v_checked;
 				const int ok = b->got_count == (int)args->nbytes &&
 				               verify_ok(b->d_recv, args->nbytes, tag);
@@ -228,6 +243,8 @@ static void measure_pair(int rank, const Task *t, const Args *args, int via_host
 	const char *src_l = rank_labels[t->src_rank], *dst_l = rank_labels[t->dst_rank];
 	if (cpus)
 		append_raw_series(args, src_l, dst_l, cpus, n_it, is_sender ? ".scpu" : ".rcpu", 0);
+	if (jitters)
+		append_raw_series(args, src_l, dst_l, jitters, n_it, is_sender ? ".sjitter" : ".rjitter", 3);
 	if (args->probe) {
 		const ProbeResult after = cpu_probe();
 		const double v[4] = {before.core_ns, before.l3_ns, after.core_ns, after.l3_ns};
@@ -238,11 +255,14 @@ static void measure_pair(int rank, const Task *t, const Args *args, int via_host
 		fill_ack(samples_us, n_samples, ack);
 		ack[ACK_V_CHECKED] = (double)v_checked;
 		ack[ACK_V_BAD]     = (double)v_bad;
+		ack[ACK_V_EARLY]   = (double)v_early;
 	}
+	if (v_stream) cudaStreamDestroy(v_stream);
 	mpi_ok(MPI_Comm_free(&pair_comm), "MPI_Comm_free(pair)");
 	free(samples_us);
 	free(times);
 	free(cpus);
+	free(jitters);
 }
 
 /* Ранги, кроме 0: ждут задание, участвуют в замере, возвращают ack. */
@@ -310,10 +330,11 @@ void schedule_one_to_one(int rank, int nproc, const Args *args, MPI_Comm node_co
 		shuffle_ints(order, n_pairs, &r);
 	}
 
-	out_printf("Order: %s seed=%u prespin_sec=%g cpu_log=%d p2p=%s verify=%d\n",
+	out_printf("Order: %s seed=%u prespin_sec=%g cpu_log=%d p2p=%s verify=%d sync=%s cuda_sync=%d skew_us=%g\n",
 	           args->random_order ? "random" : "seq", args->seed, args->prespin_sec,
 	           args->cpu_log ? 1 : 0, args->p2p_nonblocking ? "nonblocking" : "blocking",
-	           args->verify ? 1 : 0);
+	           args->verify ? 1 : 0, args->sync_mode == SYNC_RTT ? "rtt" : "barrier",
+	           args->no_cuda_sync ? 0 : 1, args->rtt_skew_us);
 
 	double *metric = xcalloc((size_t)nproc * (size_t)nproc * ACK_FIELDS, sizeof(double));
 	/* Строки pair_time копятся и печатаются после всех пар, как в gpu_tests */

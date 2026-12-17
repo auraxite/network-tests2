@@ -446,7 +446,9 @@ int main(int argc, char **argv) {
 	int *gpu_numa = gather_gpu_numa(rank, nproc, &args, &ri);
 
 	mpi_ok(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier before benchmark");
-	if (args.mode == MODE_ONE_TO_ONE)
+	if (args.diag_errors)
+		run_error_diagnostics(rank, nproc, rank_labels);
+	else if (args.mode == MODE_ONE_TO_ONE)
 		schedule_one_to_one(rank, nproc, &args, node_comm, local_rank, on_my_node, rank_labels,
 		                    gpu_numa);
 	else

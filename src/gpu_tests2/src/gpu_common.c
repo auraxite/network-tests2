@@ -100,6 +100,12 @@ void help(int rank) {
 		"                  (raw/*.sprobe, *.rprobe: core_ns l3_ns before, then after)\n"
 		"  --verify        new pattern in every message, receiver checks length and content outside\n"
 		"                  the timed interval; lines \"verify src -> dst checked= bad= early=\"\n"
+		"  --sync S        rtt (default) | barrier\n"
+		"  --rtt-window-us U  RTT slot step in us (0 = auto)\n"
+		"  --rtt-skew-us S artificial sender start skew in us (one_to_one, RTT only)\n"
+		"  --rtt-jitter-log save RTT slot wake-up deviations in us (raw/*.sjitter, *.rjitter)\n"
+		"  --no-cuda-sync  one_to_one: skip cudaDeviceSynchronize inside [t0, t1] (for error/verify tests)\n"
+		"  --diag-errors   run timer, idle cudaDeviceSynchronize and RTT clock-drift microbenchmarks\n"
 		"  --stat S        all | avg | med | min | max | var | std\n"
 		"  --out FILE, -o FILE  write output to FILE (rank 0 only)\n"
 		"  --debug, -d     verbose debug logs to stderr\n"
@@ -289,6 +295,14 @@ Args parse_args(int argc, char **argv, int rank) {
 		} else if (!strcmp(s, "--rtt-window-us")) {
 			a.rtt_window_us = atof(next_arg(argc, argv, &i, s, rank));
 			if (a.rtt_window_us < 0.0) bad_arg(rank, "--rtt-window-us must be >= 0");
+		} else if (!strcmp(s, "--rtt-skew-us")) {
+			a.rtt_skew_us = atof(next_arg(argc, argv, &i, s, rank));
+		} else if (!strcmp(s, "--rtt-jitter-log")) {
+			a.rtt_jitter_log = 1;
+		} else if (!strcmp(s, "--no-cuda-sync")) {
+			a.no_cuda_sync = 1;
+		} else if (!strcmp(s, "--diag-errors")) {
+			a.diag_errors = 1;
 		} else if (!strcmp(s, "--help") || !strcmp(s, "-h")) {
 			help(rank);
 			mpi_ok(MPI_Finalize(), "MPI_Finalize");
@@ -834,11 +848,158 @@ void rtt_sync_rebase(RttSync *rs, MPI_Comm comm, int next_iter) {
 	rs->t0 = t_next - (double)next_iter * rs->window;
 }
 
-void rtt_sync_wait(RttSync *rs, int iter) {
-	const double target = rs->t0 + (double)iter * rs->window;
-	if (MPI_Wtime() - rs->delta > target)
+double rtt_sync_wait_offset(RttSync *rs, int iter, double offset_s) {
+	const double target = rs->t0 + (double)iter * rs->window + offset_s;
+	double now = MPI_Wtime() - rs->delta;
+	if (now > target) {
 		++rs->misses;
-	while (MPI_Wtime() - rs->delta < target) {}
+		return (now - target) * 1e6;
+	}
+	while ((now = MPI_Wtime() - rs->delta) < target) {}
+	return (now - target) * 1e6;
+}
+
+void rtt_sync_wait(RttSync *rs, int iter) {
+	(void)rtt_sync_wait_offset(rs, iter, 0.0);
+}
+
+static double pct_sorted(const double *sorted, size_t n, double p) {
+	if (n == 0) return 0.0;
+	size_t idx = (size_t)(p * (double)(n - 1));
+	if (idx >= n) idx = n - 1;
+	return sorted[idx];
+}
+
+/* Контрольные микробенчмарки погрешностей (--diag-errors). */
+void run_error_diagnostics(int rank, int nproc, char **rank_labels) {
+	/* 1. Накладные расходы и разрешение MPI_Wtime, epoch_now, current_cpu */
+	enum { N_TIMER = 100000, N_CUDA = 10000, N_DRIFT_STEPS = 30 };
+	double *dt = xmalloc((size_t)N_TIMER * sizeof(double));
+	double  min_pos = 1e30;
+	for (int i = 0; i < N_TIMER; ++i) {
+		const double t0 = MPI_Wtime();
+		const double t1 = MPI_Wtime();
+		const double d  = (t1 - t0) * 1e6;
+		dt[i] = d;
+		if (d > 0.0 && d < min_pos) min_pos = d;
+	}
+	qsort(dt, (size_t)N_TIMER, sizeof(double), cmp_double);
+	const double wtick_us = MPI_Wtick() * 1e6;
+	const double wt_med = pct_sorted(dt, N_TIMER, 0.50);
+	const double wt_p95 = pct_sorted(dt, N_TIMER, 0.95);
+	const double wt_p99 = pct_sorted(dt, N_TIMER, 0.99);
+
+	/* epoch_now() overhead */
+	volatile double sink_d = 0.0;
+	for (int i = 0; i < N_TIMER; ++i) {
+		const double t0 = MPI_Wtime();
+		sink_d += epoch_now();
+		const double t1 = MPI_Wtime();
+		dt[i] = (t1 - t0) * 1e6;
+	}
+	qsort(dt, (size_t)N_TIMER, sizeof(double), cmp_double);
+	const double ep_med = pct_sorted(dt, N_TIMER, 0.50);
+	const double ep_p95 = pct_sorted(dt, N_TIMER, 0.95);
+
+	/* current_cpu() overhead */
+	volatile int sink_i = 0;
+	for (int i = 0; i < N_TIMER; ++i) {
+		const double t0 = MPI_Wtime();
+		sink_i += current_cpu();
+		const double t1 = MPI_Wtime();
+		dt[i] = (t1 - t0) * 1e6;
+	}
+	qsort(dt, (size_t)N_TIMER, sizeof(double), cmp_double);
+	const double cpu_med = pct_sorted(dt, N_TIMER, 0.50);
+	const double cpu_p95 = pct_sorted(dt, N_TIMER, 0.95);
+	(void)sink_d; (void)sink_i;
+
+	/* 2. Стоимость cudaDeviceSynchronize() на простаивающем GPU */
+	cuda_ok(cudaDeviceSynchronize(), "diag: warm cudaDeviceSynchronize");
+	for (int i = 0; i < N_CUDA; ++i) {
+		const double t0 = MPI_Wtime();
+		cuda_ok(cudaDeviceSynchronize(), "diag: idle cudaDeviceSynchronize");
+		const double t1 = MPI_Wtime();
+		dt[i] = (t1 - t0) * 1e6;
+	}
+	qsort(dt, (size_t)N_CUDA, sizeof(double), cmp_double);
+	const double cs_min = dt[0];
+	const double cs_med = pct_sorted(dt, N_CUDA, 0.50);
+	const double cs_p95 = pct_sorted(dt, N_CUDA, 0.95);
+	const double cs_p99 = pct_sorted(dt, N_CUDA, 0.99);
+	free(dt);
+
+	/* Собираем сводку на ранг 0 */
+	double local_stats[12] = {
+		wtick_us, min_pos < 1e29 ? min_pos : 0.0, wt_med, wt_p95, wt_p99,
+		ep_med, ep_p95, cpu_med, cpu_p95,
+		cs_min, cs_med, cs_p95
+	};
+	double local_cs_p99 = cs_p99;
+	double *all_stats  = rank == 0 ? xmalloc((size_t)nproc * 12 * sizeof(double)) : NULL;
+	double *all_cs_p99 = rank == 0 ? xmalloc((size_t)nproc * sizeof(double)) : NULL;
+	mpi_ok(MPI_Gather(local_stats, 12, MPI_DOUBLE, all_stats, 12, MPI_DOUBLE, 0, MPI_COMM_WORLD),
+	       "diag: MPI_Gather stats");
+	mpi_ok(MPI_Gather(&local_cs_p99, 1, MPI_DOUBLE, all_cs_p99, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD),
+	       "diag: MPI_Gather cs_p99");
+	if (rank == 0) {
+		for (int r = 0; r < nproc; ++r) {
+			const double *s = all_stats + (size_t)r * 12;
+			out_printf("diag_timer rank=%s wtick_us=%.6f min_pos_us=%.6f wtime_med_us=%.4f "
+			           "wtime_p95_us=%.4f wtime_p99_us=%.4f epoch_med_us=%.4f epoch_p95_us=%.4f "
+			           "cpu_med_us=%.4f cpu_p95_us=%.4f\n",
+			           rank_labels[r], s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8]);
+			out_printf("diag_cuda_sync rank=%s idle_min_us=%.4f idle_med_us=%.4f "
+			           "idle_p95_us=%.4f idle_p99_us=%.4f\n",
+			           rank_labels[r], s[9], s[10], s[11], all_cs_p99[r]);
+		}
+	}
+	free(all_stats);
+	free(all_cs_p99);
+
+	/* 3. Повторная калибровка смещения часов и оценка дрейфа (30 шагов по ~1 с) */
+	mpi_ok(MPI_Barrier(MPI_COMM_WORLD), "diag: barrier before clock drift");
+	const double t_start = MPI_Wtime();
+	for (int step = 0; step < N_DRIFT_STEPS; ++step) {
+		if (step > 0) {
+			struct timespec ts = {1, 0};
+			nanosleep(&ts, NULL);
+		}
+		mpi_ok(MPI_Barrier(MPI_COMM_WORLD), "diag: barrier step");
+		const double t_rel = MPI_Wtime() - t_start;
+		if (rank == 0) {
+			for (int p = 1; p < nproc; ++p) {
+				double min_rtt = 1e30, best_delta = 0.0;
+				for (int k = 0; k < RTT_CAL_ITERS; ++k) {
+					const double t_send = MPI_Wtime();
+					double t_peer = 0.0;
+					mpi_ok(MPI_Send(&t_send, 1, MPI_DOUBLE, p, RTT_CAL_TAG, MPI_COMM_WORLD),
+					       "diag: Send");
+					mpi_ok(MPI_Recv(&t_peer, 1, MPI_DOUBLE, p, RTT_CAL_TAG, MPI_COMM_WORLD,
+					                MPI_STATUS_IGNORE), "diag: Recv");
+					const double t_recv = MPI_Wtime();
+					const double rtt = t_recv - t_send;
+					if (rtt < min_rtt) {
+						min_rtt = rtt;
+						best_delta = t_peer - (t_send + 0.5 * rtt);
+					}
+				}
+				out_printf("diag_clock root=%s peer=%s step=%d t_sec=%.3f min_rtt_us=%.4f "
+				           "delta_us=%.4f\n",
+				           rank_labels[0], rank_labels[p], step, t_rel, min_rtt * 1e6,
+				           best_delta * 1e6);
+			}
+		} else {
+			for (int k = 0; k < RTT_CAL_ITERS; ++k) {
+				double dummy = 0.0;
+				mpi_ok(MPI_Recv(&dummy, 1, MPI_DOUBLE, 0, RTT_CAL_TAG, MPI_COMM_WORLD,
+				                MPI_STATUS_IGNORE), "diag: Recv peer");
+				const double t_now = MPI_Wtime();
+				mpi_ok(MPI_Send(&t_now, 1, MPI_DOUBLE, 0, RTT_CAL_TAG, MPI_COMM_WORLD),
+				       "diag: Send peer");
+			}
+		}
+	}
 }
 
 void gpu_prespin_run(double sec) {

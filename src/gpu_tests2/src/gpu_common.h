@@ -67,6 +67,10 @@ typedef struct {
 	int         verify;              /* --verify */
 	SyncMode    sync_mode;           /* --sync barrier|rtt */
 	double      rtt_window_us;       /* --rtt-window-us: шаг слота (0 — авто) */
+	double      rtt_skew_us;         /* --rtt-skew-us: искусственный сдвиг старта отправителя (one_to_one) */
+	int         rtt_jitter_log;      /* --rtt-jitter-log: писать отклонения от слотов RTT (.sjitter/.rjitter) */
+	int         no_cuda_sync;        /* --no-cuda-sync: one_to_one без cudaDeviceSynchronize внутри замера */
+	int         diag_errors;         /* --diag-errors: контрольные микробенчмарки погрешностей */
 	int         random_send_order;   /* --send-order random|seq (по умолчанию random) */
 	int         wait_some;           /* --wait some|any (по умолчанию some) */
 } Args;
@@ -180,7 +184,12 @@ typedef struct {
 double rtt_window_sec(const Args *args);
 void   rtt_sync_init(RttSync *rs, MPI_Comm comm, double window_s);
 void   rtt_sync_rebase(RttSync *rs, MPI_Comm comm, int next_iter);
+double rtt_sync_wait_offset(RttSync *rs, int iter, double offset_s);
 void   rtt_sync_wait(RttSync *rs, int iter);
+
+/* Контрольные микробенчмарки погрешностей (--diag-errors): таймер, idle cudaDeviceSynchronize,
+   повторная калибровка смещения часов и оценка дрейфа. */
+void   run_error_diagnostics(int rank, int nproc, char **rank_labels);
 
 /* Прогрев GPU: циклические D2D-копирования (16 МБ) в течение sec секунд. */
 void   gpu_prespin_run(double sec);

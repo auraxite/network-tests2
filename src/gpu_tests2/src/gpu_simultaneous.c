@@ -26,9 +26,12 @@ typedef struct {
 	double     **times;          /* times[src][i]: системное время начала итерации */
 	double     **rcpu;           /* --cpu-log: CPU получателя на каждой итерации */
 	double     **scpu;           /* --cpu-log: CPU отправителя на каждой итерации */
+	double     **rjitter;        /* --rtt-jitter-log: отклонение старта получателя (мкс) */
+	double     **sjitter;        /* --rtt-jitter-log: отклонение старта отправителя (мкс) */
 	double     **spos;           /* позиция отправки MPI_Isend (0..N-1) на каждой итерации */
 	size_t      *n_samples;
 	size_t      *n_scpu;
+	size_t      *n_sjitter;
 	size_t      *n_spos;
 	long        *v_checked, *v_bad, *v_early;
 	cudaStream_t v_stream;
@@ -107,8 +110,9 @@ static void one_iteration(State *s, int root, int measure, RttSync *rs, int iter
 	}
 
 	/* Общий старт итерации. Приёмы уже выставлены, поэтому синхронизация не задерживает передачу. */
+	double j_us = 0.0;
 	if (measure && rs)
-		rtt_sync_wait(rs, iter);
+		j_us = rtt_sync_wait_offset(rs, iter, 0.0);
 	else
 		mpi_ok(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(iteration)");
 	if (measure) {
@@ -119,11 +123,14 @@ static void one_iteration(State *s, int root, int measure, RttSync *rs, int iter
 			const size_t idx = s->n_samples[src];
 			s->times[src][idx] = ts;
 			if (s->rcpu) s->rcpu[src][idx] = cpu;
+			if (s->rjitter) s->rjitter[src][idx] = j_us;
 		}
-		if (s->scpu)
+		if (s->scpu || s->sjitter)
 			for (int dst = 0; dst < nproc; ++dst)
-				if (active(args->mode, root, rank, dst))
-					s->scpu[dst][s->n_scpu[dst]++] = cpu;
+				if (active(args->mode, root, rank, dst)) {
+					if (s->scpu) s->scpu[dst][s->n_scpu[dst]++] = cpu;
+					if (s->sjitter) s->sjitter[dst][s->n_sjitter[dst]++] = j_us;
+				}
 	}
 	const double t0 = measure ? MPI_Wtime() : 0.0;
 
@@ -230,9 +237,16 @@ static void run_simultaneous(int rank, int nproc, const Args *args, const int *o
 	s.times     = xcalloc((size_t)nproc, sizeof(double *));
 	s.rcpu      = args->cpu_log ? xcalloc((size_t)nproc, sizeof(double *)) : NULL;
 	s.scpu      = args->cpu_log ? xcalloc((size_t)nproc, sizeof(double *)) : NULL;
+	s.rjitter   = (args->rtt_jitter_log && args->sync_mode == SYNC_RTT)
+	                  ? xcalloc((size_t)nproc, sizeof(double *))
+	                  : NULL;
+	s.sjitter   = (args->rtt_jitter_log && args->sync_mode == SYNC_RTT)
+	                  ? xcalloc((size_t)nproc, sizeof(double *))
+	                  : NULL;
 	s.spos      = xcalloc((size_t)nproc, sizeof(double *));
 	s.n_samples = xcalloc((size_t)nproc, sizeof(size_t));
 	s.n_scpu    = xcalloc((size_t)nproc, sizeof(size_t));
+	s.n_sjitter = xcalloc((size_t)nproc, sizeof(size_t));
 	s.n_spos    = xcalloc((size_t)nproc, sizeof(size_t));
 	s.v_checked = xcalloc((size_t)nproc, sizeof(long));
 	s.v_bad     = xcalloc((size_t)nproc, sizeof(long));
@@ -258,6 +272,8 @@ static void run_simultaneous(int rank, int nproc, const Args *args, const int *o
 		s.spos[peer]    = xmalloc((size_t)args->iters * sizeof(double));
 		if (s.rcpu) s.rcpu[peer] = xmalloc((size_t)args->iters * sizeof(double));
 		if (s.scpu) s.scpu[peer] = xmalloc((size_t)args->iters * sizeof(double));
+		if (s.rjitter) s.rjitter[peer] = xmalloc((size_t)args->iters * sizeof(double));
+		if (s.sjitter) s.sjitter[peer] = xmalloc((size_t)args->iters * sizeof(double));
 	}
 	if (any_sys)
 		cuda_ok(cudaMallocHost((void **)&s.h_send, args->nbytes), "cudaMallocHost(h_send)");
@@ -334,6 +350,12 @@ static void run_simultaneous(int rank, int nproc, const Args *args, const int *o
 		if (s.scpu)
 			append_raw_series(args, rank_labels[rank], rank_labels[src], s.scpu[src],
 			                  s.n_scpu[src], ".scpu", 0);
+		if (s.rjitter)
+			append_raw_series(args, rank_labels[src], rank_labels[rank], s.rjitter[src],
+			                  s.n_samples[src], ".rjitter", 3);
+		if (s.sjitter)
+			append_raw_series(args, rank_labels[rank], rank_labels[src], s.sjitter[src],
+			                  s.n_sjitter[src], ".sjitter", 3);
 		if (s.n_spos[src] > 0)
 			append_raw_series(args, rank_labels[rank], rank_labels[src], s.spos[src],
 			                  s.n_spos[src], ".spos", 0);
@@ -352,12 +374,15 @@ static void run_simultaneous(int rank, int nproc, const Args *args, const int *o
 		free(s.spos[peer]);
 		if (s.rcpu) free(s.rcpu[peer]);
 		if (s.scpu) free(s.scpu[peer]);
+		if (s.rjitter) free(s.rjitter[peer]);
+		if (s.sjitter) free(s.sjitter[peer]);
 	}
 	if (s.h_send) cudaFreeHost(s.h_send);
 	cudaFree(s.d_send);
 	cudaFree(s.d_recv);
 	free(s.recv_host); free(s.recv_dev); free(s.samples); free(s.times); free(s.spos);
-	free(s.rcpu); free(s.scpu); free(s.n_samples); free(s.n_scpu); free(s.n_spos);
+	free(s.rcpu); free(s.scpu); free(s.rjitter); free(s.sjitter);
+	free(s.n_samples); free(s.n_scpu); free(s.n_sjitter); free(s.n_spos);
 	free(s.v_checked); free(s.v_bad); free(s.v_early);
 	free(s.recv); free(s.send); free(s.got);
 	free(s.send_order); free(s.wait_idx); free(s.wait_st);
