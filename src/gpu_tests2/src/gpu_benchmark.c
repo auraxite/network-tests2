@@ -133,8 +133,7 @@ static int closest_ib_device(const char *gpu_pci, char *out, size_t cap) {
 
 /* Выбрать GPU по локальному номеру и карту под него, до MPI_Init. Возвращает номер GPU или -1
    (тогда диагностика будет после MPI_Init). nic_out — имя карты или пустая строка. */
-static int bind_gpu_and_nic_early(char *nic_out, size_t cap, int pick_nic, const int *gpus,
-                                  int n_gpus) {
+static int bind_gpu_and_nic_early(char *nic_out, size_t cap, const int *gpus, int n_gpus) {
 	nic_out[0] = '\0';
 	const int lrank = env_local_rank();
 	if (lrank < 0) return -1;
@@ -152,7 +151,6 @@ static int bind_gpu_and_nic_early(char *nic_out, size_t cap, int pick_nic, const
 	if (cudaDeviceGetPCIBusId(pci, sizeof(pci), dev) != cudaSuccess) return dev;
 	lower(pci);   /* в /sys путь в нижнем регистре */
 
-	if (!pick_nic) return dev;   /* --env default: адаптер выбирает UCX */
 	if (closest_ib_device(pci, nic_out, cap)) {
 		char val[96];
 		snprintf(val, sizeof(val), "%s:1", nic_out);
@@ -169,12 +167,6 @@ static int bind_gpu_and_nic_early(char *nic_out, size_t cap, int pick_nic, const
    UCX_RNDV_THRESH и UCX_MEMTYPE_CACHE намеренно не выставляются. */
 static void set_ucx_for_env(const char *env) {
 	char tls[256];
-	if (!strcmp(env, "default")) {
-		/* default: только исключить TCP. Без этого на узлах с Kubernetes UCX берёт TCP через
-		   flannel.1, соединение между узлами отклоняется и не создаётся целиком (NOTES.md gpu_tests) */
-		setenv("UCX_TLS", "^tcp", 0);
-		return;
-	}
 	if (!strcmp(env, "host")) {
 		snprintf(tls, sizeof(tls), "cuda_copy,%s,cma,sm,self", IB_TLS);
 		setenv("UCX_TLS", tls, 0);
@@ -303,9 +295,6 @@ static void print_ucx_config(int cuda_aware, Env env) {
 
 	out_printf("Route:\n");
 	switch (env) {
-	case ENV_DEFAULT:
-		out_printf("  library default except UCX_TLS=^tcp (adapter chosen by UCX)\n");
-		break;
 	case ENV_HOST:
 		out_printf("  intra-node: UCX via RAM   (cuda_copy + sm/cma, no cuda_ipc)\n"
 		           "  inter-node: UCX via RAM   (cuda_copy + IB, no GPUDirect RDMA; large msgs in "
@@ -398,8 +387,7 @@ int main(int argc, char **argv) {
 	int  early_gpus[MAX_GPUS_ARG];
 	const int n_early_gpus = gpus_arg ? parse_gpu_list(gpus_arg, early_gpus, MAX_GPUS_ARG) : 0;
 	char early_nic[NIC_LEN];
-	const int early_gpu = bind_gpu_and_nic_early(early_nic, sizeof(early_nic),
-	                                             strcmp(env_arg, "default") != 0, early_gpus,
+	const int early_gpu = bind_gpu_and_nic_early(early_nic, sizeof(early_nic), early_gpus,
 	                                             n_early_gpus);
 	set_ucx_for_env(env_arg);
 

@@ -75,11 +75,9 @@ void help(int rank) {
 		"  --bytes N       message size in bytes (default 4 MB)\n"
 		"  --warmup N      warmup iterations per pair\n"
 		"  --iters N       measured iterations per pair\n"
-		"  --env E         custom | host | default (auto = custom, old name)\n"
+		"  --env E         custom | host (auto = custom, old name)\n"
 		"                  host: buffers in VRAM are given to MPI, UCX copies through RAM itself\n"
 		"                  (no cuda_ipc, no GPUDirect RDMA, pipeline fragments in RAM)\n"
-		"                  default: only UCX_TLS=^tcp, no adapter choice; Open MPI\n"
-		"                  and UCX pick the path themselves\n"
 		"  --gpus L        GPU for local ranks in order, e.g. 0,2 (default: local rank)\n"
 		"  --sys-via-host  pairs of GPUs of different CPUs on one node go via RAM\n"
 		"                  (shared RAM buffer in one_to_one, pinned RAM + MPI in simultaneous modes);\n"
@@ -114,8 +112,7 @@ void help(int rank) {
 		"  custom: UCX_TLS=cuda_copy,cuda_ipc,<ib>,cma,sm,self UCX_IB_GPU_DIRECT_RDMA=y\n"
 		"          UCX_RNDV_SCHEME=auto UCX_NET_DEVICES=<IB adapter closest to the GPU>\n"
 		"  host:   UCX_TLS=cuda_copy,<ib>,cma,sm,self UCX_IB_GPU_DIRECT_RDMA=n\n"
-		"          UCX_RNDV_SCHEME=auto <fragment memory type>=host UCX_NET_DEVICES=<closest IB>\n"
-		"  default: UCX_TLS=^tcp\n");
+		"          UCX_RNDV_SCHEME=auto <fragment memory type>=host UCX_NET_DEVICES=<closest IB>\n");
 }
 
 static void bad_arg(int rank, const char *fmt, ...) __attribute__((noreturn, format(printf, 2, 3)));
@@ -154,15 +151,13 @@ const char *mode_to_string(Mode mode) {
 static Env parse_env(const char *s, int rank) {
 	if (!strcmp(s, "custom") || !strcmp(s, "auto")) return ENV_CUSTOM;   /* auto — прежнее имя */
 	if (!strcmp(s, "host")) return ENV_HOST;
-	if (!strcmp(s, "default")) return ENV_DEFAULT;
-	bad_arg(rank, "unknown --env: %s (use custom|host|default)", s);
+	bad_arg(rank, "unknown --env: %s (use custom|host)", s);
 }
 
 const char *env_to_string(Env env) {
 	switch (env) {
-	case ENV_HOST:    return "host";
-	case ENV_DEFAULT: return "default";
-	default:          return "custom";
+	case ENV_HOST: return "host";
+	default:       return "custom";
 	}
 }
 

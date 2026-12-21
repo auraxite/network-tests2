@@ -16,7 +16,7 @@ void cuda_ok(cudaError_t e, const char *msg);
 void mpi_ok(int err, const char *msg);
 int  mpi_cuda_aware(void);
 
-typedef enum { ENV_CUSTOM, ENV_HOST, ENV_DEFAULT } Env;
+typedef enum { ENV_CUSTOM, ENV_HOST } Env;
 typedef enum { STAT_ALL, STAT_AVG, STAT_MED, STAT_MIN, STAT_MAX, STAT_STD, STAT_VAR } StatOut;
 typedef enum { MODE_ONE_TO_ONE, MODE_ALL_TO_ALL, MODE_ONE_TO_ALL, MODE_ALL_TO_ONE } Mode;
 typedef enum { SYNC_BARRIER, SYNC_RTT } SyncMode;

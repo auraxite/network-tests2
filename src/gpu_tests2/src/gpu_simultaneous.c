@@ -201,9 +201,8 @@ static void one_iteration(State *s, int root, int measure, RttSync *rs, int iter
 		}
 	}
 
-	/* Одна синхронизация устройства на итерацию, уже после замеров. */
-	cuda_ok(cudaDeviceSynchronize(), "cudaDeviceSynchronize(after exchange)");
-	if (check)
+	if (check) {
+		cuda_ok(cudaDeviceSynchronize(), "verify: cudaDeviceSynchronize");
 		for (int src = 0; src < nproc; ++src) {
 			if (!active(args->mode, root, src, rank)) continue;
 			++s->v_checked[src];
@@ -211,6 +210,7 @@ static void one_iteration(State *s, int root, int measure, RttSync *rs, int iter
 			    !verify_ok(s->recv_dev[src], args->nbytes, verify_tag(it, src, 0)))
 				++s->v_bad[src];
 		}
+	}
 	mpi_ok(MPI_Waitall(nproc, s->send, MPI_STATUSES_IGNORE), "MPI_Waitall sends");
 }
 
@@ -315,7 +315,11 @@ static void run_simultaneous(int rank, int nproc, const Args *args, const int *o
 		} else {
 			mpi_ok(MPI_Barrier(MPI_COMM_WORLD), "MPI_Barrier(iters)");
 		}
-		for (int i = 0; i < args->iters; ++i) one_iteration(&s, root, 1, rs_ptr, i);
+		for (int i = 0; i < args->iters; ++i) {
+			one_iteration(&s, root, 1, rs_ptr, i);
+			if (rs_ptr && args->warmup == 0 && i == 0 && args->iters > 1)
+				rtt_sync_rebase(rs_ptr, MPI_COMM_WORLD, 1);
+		}
 		if (rs_ptr && rs.misses > 0)
 			DBG_LOG(rank, args, "RTT_MISSES round=%d misses=%ld/%d", ri, rs.misses, args->iters);
 		if (args->probe) {
